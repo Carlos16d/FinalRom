@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:final_rom/l10n/app_localizations.dart';
 
 enum AndroidPickerMode { file, files, directory }
 
@@ -218,26 +219,37 @@ class _AndroidFilePickerState extends State<AndroidFilePicker> {
       setState(() {
         _entities = [];
         _isLoading = false;
-        _errorMessage = 'Permission denied — cannot read this folder.';
+        _errorMessage = AppLocalizations.of(context)!.pickerPermissionDenied;
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _entities = [];
         _isLoading = false;
-        _errorMessage = 'Could not open folder: $e';
+        _errorMessage = AppLocalizations.of(context)!.pickerCouldNotOpen('$e');
       });
     }
   }
 
   // ── Helpers ─────────────────────────────────────────────────────────────────
 
+  /// The storage labels are built without a BuildContext (see
+  /// [_discoverStorageRoots]), so they carry fixed markers that are translated
+  /// here, when they are displayed.
+  String _rootLabel(String label) {
+    final loc = AppLocalizations.of(context)!;
+    if (label == 'Internal Storage') return loc.pickerInternalStorage;
+    final removable = RegExp(r'^Removable Storage \((.*)\)$').firstMatch(label);
+    if (removable != null) return loc.pickerRemovableStorage(removable.group(1)!);
+    return label;
+  }
+
   String _buildTitle() {
-    if (_currentDirectory == null) return 'Select Storage';
+    if (_currentDirectory == null) return AppLocalizations.of(context)!.pickerSelectStorage;
     final path = _currentDirectory!.path;
     final matchedRoot =
         _storageRoots.where((r) => r.path == path).firstOrNull;
-    if (matchedRoot != null) return matchedRoot.label;
+    if (matchedRoot != null) return _rootLabel(matchedRoot.label);
     return p.basename(path);
   }
 
@@ -275,7 +287,9 @@ class _AndroidFilePickerState extends State<AndroidFilePicker> {
     return [
       IconButton(
         icon: Icon(allSelected ? Icons.deselect : Icons.select_all),
-        tooltip: allSelected ? 'Deselect All' : 'Select All',
+        tooltip: allSelected
+                  ? AppLocalizations.of(context)!.pickerDeselectAll
+                  : AppLocalizations.of(context)!.pickerSelectAll,
         onPressed: () {
           setState(() {
             if (allSelected) {
@@ -309,7 +323,7 @@ class _AndroidFilePickerState extends State<AndroidFilePicker> {
           title: Text(_buildTitle()),
           leading: IconButton(
             icon: const Icon(Icons.arrow_upward),
-            tooltip: 'Go up',
+            tooltip: AppLocalizations.of(context)!.pickerGoUp,
             onPressed: _isLoading ? null : _navigateUp,
           ),
           actions: _buildActions(),
@@ -328,11 +342,11 @@ class _AndroidFilePickerState extends State<AndroidFilePicker> {
     // ── Storage roots overview ────────────────────────────────────────────────
     if (_currentDirectory == null) {
       if (_storageRoots.isEmpty) {
-        return const Center(
+        return Center(
           child: Padding(
-            padding: EdgeInsets.all(24),
+            padding: const EdgeInsets.all(24),
             child: Text(
-              'No storage volumes found.',
+              AppLocalizations.of(context)!.pickerNoVolumes,
               textAlign: TextAlign.center,
             ),
           ),
@@ -343,7 +357,7 @@ class _AndroidFilePickerState extends State<AndroidFilePicker> {
           for (final root in _storageRoots)
             ListTile(
               leading: const Icon(Icons.storage),
-              title: Text(root.label),
+              title: Text(_rootLabel(root.label)),
               subtitle: Text(root.path),
               onTap: () => _enterDirectory(Directory(root.path)),
             ),
@@ -387,8 +401,8 @@ class _AndroidFilePickerState extends State<AndroidFilePicker> {
               const SizedBox(height: 12),
               Text(
                 widget.allowedExtensions.isNotEmpty
-                    ? 'No ${widget.allowedExtensions.join(' / ').toUpperCase()} files in this folder.'
-                    : 'This folder is empty.',
+                    ? AppLocalizations.of(context)!.pickerNoFilesOfType(widget.allowedExtensions.join(' / ').toUpperCase())
+                    : AppLocalizations.of(context)!.pickerFolderEmpty,
                 textAlign: TextAlign.center,
                 style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
               ),
@@ -451,7 +465,7 @@ class _AndroidFilePickerState extends State<AndroidFilePicker> {
         onPressed: () =>
             Navigator.of(context).pop(_currentDirectory!.path),
         icon: const Icon(Icons.check),
-        label: const Text('Select this folder'),
+        label: Text(AppLocalizations.of(context)!.pickerSelectFolder),
       );
     }
     if (widget.mode == AndroidPickerMode.files &&
@@ -460,7 +474,7 @@ class _AndroidFilePickerState extends State<AndroidFilePicker> {
         onPressed: () =>
             Navigator.of(context).pop(_selectedFiles.toList()),
         icon: const Icon(Icons.check),
-        label: Text('Select (${_selectedFiles.length})'),
+        label: Text(AppLocalizations.of(context)!.pickerSelectCount(_selectedFiles.length)),
       );
     }
     return null;

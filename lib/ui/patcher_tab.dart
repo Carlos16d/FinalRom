@@ -203,7 +203,7 @@ class _PatcherTabState extends State<PatcherTab> {
                           AppSpacing.gapLg,
                         ] else if (state is PatcherSuccess) ...[
                           Text(
-                            '${loc.statusDone} in ${(state.duration.inMilliseconds / 1000).toStringAsFixed(2)}s',
+                            loc.doneInSeconds('${(state.duration.inMilliseconds / 1000).toStringAsFixed(2)}'),
                             textAlign: TextAlign.center,
                             style: TextStyle(color: context.semantic.success),
                           ),

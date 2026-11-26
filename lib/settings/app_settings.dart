@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:equatable/equatable.dart';
 
+import 'chd_profile.dart';
 import 'performance_preset.dart';
 
 enum OutputLocation { nextToSource, customDir, appDocuments }
@@ -29,6 +30,10 @@ class AppSettings extends Equatable {
 
   /// CHD hunk size in bytes (chdman `-hs`). 0 means the chdman default.
   final int chdHunkBytes;
+
+  /// How the CHD encoder trades speed against size (see [ChdProfile]). The
+  /// codecs / block size above are only used by [ChdProfile.custom].
+  final ChdProfile chdProfile;
 
   /// Zstandard worker thread count for NSZ compression. 0 means default (cores - 2).
   final int nszThreadCount;
@@ -59,6 +64,7 @@ class AppSettings extends Equatable {
     this.chdCodecs = 'cdlz,cdzl,cdfl',
     this.chdNumProcessors = 0,
     this.chdHunkBytes = 0,
+    this.chdProfile = ChdProfile.fast,
     this.nszThreadCount = 1,
     this.nszChunkSizeMB = 2,
     this.nszParallel = true,
@@ -81,6 +87,7 @@ class AppSettings extends Equatable {
     String? chdCodecs,
     int? chdNumProcessors,
     int? chdHunkBytes,
+    ChdProfile? chdProfile,
     int? nszThreadCount,
     int? nszChunkSizeMB,
     bool? nszParallel,
@@ -101,6 +108,7 @@ class AppSettings extends Equatable {
       chdCodecs: chdCodecs ?? this.chdCodecs,
       chdNumProcessors: chdNumProcessors ?? this.chdNumProcessors,
       chdHunkBytes: chdHunkBytes ?? this.chdHunkBytes,
+      chdProfile: chdProfile ?? this.chdProfile,
       nszThreadCount: nszThreadCount ?? this.nszThreadCount,
       nszChunkSizeMB: nszChunkSizeMB ?? this.nszChunkSizeMB,
       nszParallel: nszParallel ?? this.nszParallel,
@@ -145,6 +153,7 @@ class AppSettings extends Equatable {
         chdCodecs,
         chdNumProcessors,
         chdHunkBytes,
+        chdProfile,
         nszThreadCount,
         nszChunkSizeMB,
         nszParallel,

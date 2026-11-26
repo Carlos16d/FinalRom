@@ -258,7 +258,7 @@ class _ThreeDsTabState extends State<ThreeDsTab> {
                           )
                         else ...[
                           Text(
-                            '${loc.statusDone} in ${(state.duration.inMilliseconds / 1000).toStringAsFixed(2)}s',
+                            loc.doneInSeconds((state.duration.inMilliseconds / 1000).toStringAsFixed(2)),
                             textAlign: TextAlign.center,
                             style: TextStyle(color: context.semantic.success),
                           ),
@@ -309,6 +309,7 @@ class _ThreeDsTabState extends State<ThreeDsTab> {
   }
 
   Widget _buildCumulativeBatchProgress(BuildContext context, List<BatchItem> items) {
+    final loc = AppLocalizations.of(context)!;
     final theme = Theme.of(context);
     if (items.isEmpty) return const SizedBox.shrink();
 
@@ -337,7 +338,7 @@ class _ThreeDsTabState extends State<ThreeDsTab> {
         final totalEstSec = elapsedSec / fraction;
         final remainingSec = totalEstSec - elapsedSec;
         if (remainingSec > 0.5) {
-          etaText = ' • ${remainingSec.toStringAsFixed(0)}s remaining';
+          etaText = ' • ${loc.etaSecondsLeft(remainingSec.toStringAsFixed(0))}';
         }
       }
     }
@@ -359,11 +360,11 @@ class _ThreeDsTabState extends State<ThreeDsTab> {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 Text(
-                  'Overall Batch Progress',
+                  loc.batchOverallTitle,
                   style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.bold),
                 ),
                 Text(
-                  'File $completed of $total$etaText',
+                  '${loc.queueFileProgress(completed, total)}$etaText',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: theme.colorScheme.primary,
                     fontWeight: FontWeight.w500,
@@ -375,7 +376,7 @@ class _ThreeDsTabState extends State<ThreeDsTab> {
             LinearProgressIndicator(value: fraction),
             AppSpacing.gapSm,
             Text(
-              'Overall Progress: $percent%',
+              loc.overallProgress(percent),
               style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
             ),
           ],
@@ -543,7 +544,7 @@ class _ThreeDsTabState extends State<ThreeDsTab> {
                         if (item.trimMessage != null) parts.add(item.trimMessage!);
                         if (item.status == BatchItemStatus.success && item.duration != null) {
                           parts.add(
-                            'Done in ${(item.duration!.inMilliseconds / 1000).toStringAsFixed(2)}s',
+                            AppLocalizations.of(context)!.doneInSeconds((item.duration!.inMilliseconds / 1000).toStringAsFixed(2)),
                           );
                         }
                         if (parts.isNotEmpty) return Text(parts.join(' - '));

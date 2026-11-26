@@ -14,6 +14,7 @@ list(APPEND FLUTTER_FFI_PLUGIN_LIST
   jni
   mbedtls_ffi
   xdelta3_ffi
+  xdvdfs_ffi
   zstd_ffi
 )
 

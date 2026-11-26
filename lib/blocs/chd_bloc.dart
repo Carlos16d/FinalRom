@@ -6,6 +6,7 @@ import 'package:ffi/ffi.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:equatable/equatable.dart';
 import '../../services/chd_worker.dart';
+import '../settings/chd_profile.dart';
 import 'queue_progress.dart';
 import 'package:logging/logging.dart';
 
@@ -28,17 +29,23 @@ class ChdJob extends Equatable {
   /// [outputPath]. Always false for create.
   final bool sourceIsDvd;
 
+  /// For [ChdAction.create], true to write this file as a DVD CHD (chdman
+  /// createdvd). It is combined (OR) with [StartChd.createDvd], so a queue can
+  /// mix CD and DVD images. Ignored by extract.
+  final bool createDvd;
+
   const ChdJob({
     required this.action,
     required this.inputPath,
     required this.outputPath,
     this.outputBinPath,
     this.sourceIsDvd = false,
+    this.createDvd = false,
   });
 
   @override
   List<Object?> get props =>
-      [action, inputPath, outputPath, outputBinPath, sourceIsDvd];
+      [action, inputPath, outputPath, outputBinPath, sourceIsDvd, createDvd];
 }
 
 // --- Events ---
@@ -61,15 +68,26 @@ class StartChd extends ChdEvent {
   /// CHDs. Applies to the whole queue; ignored by extract jobs.
   final bool createDvd;
 
+  /// Compression profile for create jobs. When set, each create job gets the
+  /// options this profile defines for its disc type (CD or DVD); [options] then
+  /// only supplies the thread count and the custom-profile codecs / block size.
+  /// When null, [options] is used as is for every job (the old behaviour).
+  final ChdProfile? profile;
+
+  /// Localised texts for the native result codes (see [ChdParams.messages]).
+  final Map<int, String> messages;
+
   const StartChd({
     required this.jobs,
     this.force = false,
     this.options = const ChdOptions(),
     this.createDvd = false,
+    this.profile,
+    this.messages = const {},
   });
 
   @override
-  List<Object?> get props => [jobs, force, options, createDvd];
+  List<Object?> get props => [jobs, force, options, createDvd, profile, messages];
 }
 
 class CancelChd extends ChdEvent {}
@@ -134,6 +152,12 @@ class ChdBloc extends Bloc<ChdEvent, ChdState> {
   // Shared options/force for every job in the current queue.
   ChdOptions _options = const ChdOptions();
 
+  // Compression profile of the current queue (null = use _options unchanged).
+  ChdProfile? _profile;
+
+  // Localised native error texts for the current queue.
+  Map<int, String> _messages = const {};
+
   // Whether create jobs in the current queue produce DVD CHDs instead of CD.
   bool _createDvd = false;
 
@@ -194,7 +218,13 @@ class ChdBloc extends Bloc<ChdEvent, ChdState> {
       numProcessors: event.options.numProcessors,
       hunkBytes: event.options.hunkBytes,
       force: event.force || event.options.force,
+      zstdLevel: event.options.zstdLevel,
+      lzmaLevel: event.options.lzmaLevel,
+      adaptive: event.options.adaptive,
+      probePermille: event.options.probePermille,
     );
+    _profile = event.profile;
+    _messages = event.messages;
     _createDvd = event.createDvd;
     _startTime = DateTime.now();
 
@@ -205,7 +235,7 @@ class ChdBloc extends Bloc<ChdEvent, ChdState> {
   /// the original single-file start path; called once per file in the queue.
   void _startJob(ChdJob job, Emitter<ChdState> emit) {
     final actionLabel = job.action == ChdAction.create
-        ? 'create (${_createDvd ? 'DVD' : 'CD'})'
+        ? 'create (${_isDvdCreate(job) ? 'DVD' : 'CD'})'
         : 'extract (${job.sourceIsDvd ? 'DVD' : 'CD'})';
     _logger.info('CHD job ${_currentIndex + 1}/${_jobs.length}: '
         'action=$actionLabel, path=${job.inputPath}');
@@ -237,11 +267,12 @@ class ChdBloc extends Bloc<ChdEvent, ChdState> {
           inputPath: job.inputPath,
           outputPath: job.outputPath,
           outputBinPath: job.outputBinPath,
-          options: _options,
-          createDvd: _createDvd,
+          options: _optionsFor(job),
+          createDvd: _isDvdCreate(job),
           sourceIsDvd: job.sourceIsDvd,
           progressAddress: _progressCell!.address,
           cancelAddress: _cancelCell!.address,
+          messages: _messages,
           sendPort: _receivePort!.sendPort,
         ),
       );
@@ -249,6 +280,24 @@ class ChdBloc extends Bloc<ChdEvent, ChdState> {
     } catch (e) {
       add(_ChdFinished(ChdResult(success: false, error: e.toString())));
     }
+  }
+
+  /// Whether this create job writes a DVD CHD (queue-wide flag OR per job).
+  bool _isDvdCreate(ChdJob job) =>
+      job.action == ChdAction.create && (_createDvd || job.createDvd);
+
+  /// The native options for one job: the profile's options for its disc type,
+  /// or the queue's plain options when no profile was given / for extraction.
+  ChdOptions _optionsFor(ChdJob job) {
+    final profile = _profile;
+    if (profile == null || job.action != ChdAction.create) return _options;
+    return profile.optionsFor(
+      isDvd: _isDvdCreate(job),
+      numProcessors: _options.numProcessors,
+      customCodecs: _options.codecs ?? '',
+      customHunkBytes: _options.hunkBytes,
+      force: _options.force,
+    );
   }
 
   QueuePosition get _position =>

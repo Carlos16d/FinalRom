@@ -126,6 +126,9 @@ private:
 	uint32_t                m_hunkbytes;        // number of bytes in a hunk
 	chd_compressor::ptr     m_compressor[4];    // array of active codecs
 	std::vector<uint8_t>    m_compress_test;    // test buffer for compression
+	int                     m_probe_permille = 0; // Final ROM: hunks the probe says can't shrink below this ratio are stored raw (0 = off)
+	bool                    m_adaptive = false;   // Final ROM: adaptive encoder enabled
+	bool                    m_cd_group = false;   // Final ROM: the codec list is made of CD composite codecs
 #if CHDCODEC_VERIFY_COMPRESSION
 	chd_decompressor::ptr   m_decompressor[4];  // array of active codecs
 	std::vector<uint8_t>    m_decompressed;     // verification buffer
@@ -173,5 +176,14 @@ enum
 {
 	AVHUFF_CODEC_DECOMPRESS_CONFIG = 1
 };
+
+// Final ROM: encoder-only tuning, captured per thread when a compressor is
+// constructed (call it on the thread that starts the compression). It never
+// changes the CHD v5 format: every file stays readable by chdman/MAME/libchdr.
+//   zstd_level : 1..22 for the zstd/cdzs codecs (0 = MAME's fixed level 22)
+//   lzma_level : 2..9 for lzma/cdlz (0 = MAME's fixed level 8)
+//   adaptive   : non-zero enables the per-hunk probe + codec cascade
+//   probe_permille: see chdman_ffi.h (0 = off)
+void finalrom_chd_set_tuning(int zstd_level, int lzma_level, int adaptive, int probe_permille);
 
 #endif // MAME_LIB_UTIL_CHDCODEC_H

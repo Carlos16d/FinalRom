@@ -256,5 +256,284 @@
   "tabArchive": "Archive",
   "archiveFormat": "Format",
   "archiveCompressHint": "Drop any file here to compress",
-  "archiveDecompressHint": "Drop a .zip / .gz / .zst file here"
+  "archiveDecompressHint": "Drop a .zip / .gz / .zst file here",
+  "tabXbox": "Xbox",
+  "btnRemove": "Remove",
+  "btnClose": "Close",
+  "sizeChange": "{before} → {after} ({percent})",
+  "@sizeChange": {
+    "placeholders": {
+      "before": {
+        "type": "String"
+      },
+      "after": {
+        "type": "String"
+      },
+      "percent": {
+        "type": "String"
+      }
+    }
+  },
+  "etaRemaining": "About {time} left",
+  "@etaRemaining": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "etaSecondsLeft": "{seconds}s remaining",
+  "@etaSecondsLeft": {
+    "placeholders": {
+      "seconds": {
+        "type": "String"
+      }
+    }
+  },
+  "doneInSeconds": "Done in {seconds}s",
+  "@doneInSeconds": {
+    "placeholders": {
+      "seconds": {
+        "type": "String"
+      }
+    }
+  },
+  "batchOverallTitle": "Overall Batch Progress",
+  "overallProgress": "Overall Progress: {percent}%",
+  "@overallProgress": {
+    "placeholders": {
+      "percent": {
+        "type": "String"
+      }
+    }
+  },
+  "chdDiscTypeAuto": "Automatic",
+  "chdDiscTypeAutoHelp": "Detects CD or DVD for each file.",
+  "chdDiscTypeXbox": "Xbox DVD",
+  "chdProfileTitle": "Compression profile",
+  "chdProfileTurbo": "Turbo",
+  "chdProfileTurboDesc": "The fastest option (Zstandard). Needs an emulator recent enough to read zstd CHDs.",
+  "chdProfileFast": "Fast (recommended)",
+  "chdProfileFastDesc": "About 5× faster than standard chdman and a smaller file. Works in every emulator.",
+  "chdProfileCompact": "Compact",
+  "chdProfileCompactDesc": "The smallest file. Slower than Fast, but still faster than standard chdman.",
+  "chdProfileCompatible": "Standard (chdman)",
+  "chdProfileCompatibleDesc": "Same codecs and block size as the original chdman, for tools that expect them.",
+  "chdProfileCustom": "Custom",
+  "chdProfileCustomDesc": "Uses the codecs and block size set in Settings.",
+  "chdEmptyCreate": "Drag a .cue, .gdi or .iso here, or tap \"Add files\".",
+  "chdEmptyExtract": "Drag a .chd here, or tap \"Add files\".",
+  "chdErrOpenInput": "Unable to open the input file.",
+  "chdErrOpenOutput": "Unable to create the output file.",
+  "chdErrInvalidInput": "The input is not a valid disc image or CHD.",
+  "chdErrOutputExists": "The output file already exists.",
+  "chdErrCodec": "A compression codec failed.",
+  "chdErrInternal": "The CHD engine failed with an internal error.",
+  "chdErrLibUnavailable": "The CHD library is not available on this platform.",
+  "chdCodecBest": "Best size (LZMA)",
+  "chdCodecFastest": "Fastest (Deflate)",
+  "chdCodecZstd": "Zstandard",
+  "chdCodecCustom": "Custom…",
+  "chdThreadsTitle": "CPU threads",
+  "chdThreadsAll": "All available cores",
+  "chdThreadsCount": "{count} thread(s)",
+  "@chdThreadsCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "chdHunkSizeTitle": "Block size (hunk)",
+  "chdHunkBytesValue": "{bytes} bytes",
+  "@chdHunkBytesValue": {
+    "placeholders": {
+      "bytes": {
+        "type": "int"
+      }
+    }
+  },
+  "xboxModeRewrite": "Shrink ISO",
+  "xboxModeUnpack": "Extract files",
+  "xboxModePack": "Create ISO",
+  "xboxModeRewriteDesc": "Removes the video partition and the empty space from an Original Xbox disc dump and writes a lean XISO, ready for xemu or a modded console. The game files are not changed.",
+  "xboxModeUnpackDesc": "Copies every file of the game (default.xbe, media…) from an Xbox ISO into a folder.",
+  "xboxModePackDesc": "Builds an XISO from a folder that holds the game files.",
+  "xboxAddFolder": "Add folder",
+  "xboxEmptyImages": "Drag an Xbox .iso here, or tap \"Add files\".",
+  "xboxEmptyFolders": "Drag the game folder here, or tap \"Add folder\".",
+  "xboxHintImages": "Drop an Xbox .iso here",
+  "xboxHintFolder": "Drop the game folder here",
+  "xboxNeedFolder": "Pick a folder, not a file.",
+  "xboxBtnRewrite": "Shrink",
+  "xboxBtnUnpack": "Extract",
+  "xboxBtnPack": "Create ISO",
+  "xboxStatusRewriting": "Shrinking image…",
+  "xboxStatusUnpacking": "Extracting files…",
+  "xboxStatusPacking": "Building ISO…",
+  "xboxKindDump": "Full disc dump",
+  "xboxFilesSummary": "{files} files · {size}",
+  "@xboxFilesSummary": {
+    "placeholders": {
+      "files": {
+        "type": "int"
+      },
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "xboxReduceEstimate": "shrinks to about {size}",
+  "@xboxReduceEstimate": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "xboxNotXboxImage": "This is not an Original Xbox disc image.",
+  "xboxViewContents": "View files",
+  "xboxContentsSummary": "{files} files in {dirs} folders · {size}",
+  "@xboxContentsSummary": {
+    "placeholders": {
+      "files": {
+        "type": "int"
+      },
+      "dirs": {
+        "type": "int"
+      },
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "xboxInvalidSelection": "\"{name}\" is not an Original Xbox disc image.",
+  "@xboxInvalidSelection": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "xboxExtractedTo": "Extracted to {name}",
+  "@xboxExtractedTo": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "xboxErrOpenInput": "Unable to open the input.",
+  "xboxErrOpenOutput": "Unable to create the output.",
+  "xboxErrIo": "A read or write error occurred (is the disk full?).",
+  "xboxErrInvalidArg": "The output must not be the same file as the input, nor inside the source folder.",
+  "xboxErrTooLarge": "The content exceeds what the XDVDFS format can store (files up to 4 GiB; each folder holds about 64 KB of entries).",
+  "xboxErrName": "A file name cannot be stored in an Xbox image (names must use Windows-1252 characters and be unique ignoring case).",
+  "xboxErrInternal": "The Xbox engine failed with an internal error.",
+  "settingsGroupAppearance": "Appearance & Language",
+  "settingsGroupProcessing": "Processing Options",
+  "settingsGroupPerformance": "Performance",
+  "settingsGroup3ds": "3DS Options",
+  "settingsGroupPatcher": "Patcher Options",
+  "settingsGroupChd": "CHD Options",
+  "settingsGroupSwitch": "Switch Options",
+  "settingsGroupSystem": "System & About",
+  "accentColorTitle": "Theme Accent Color",
+  "accentColorSubtitle": "Choose a custom seed color for the app theme",
+  "performancePresetTitle": "Performance preset",
+  "performanceCustomNote": "Using the individual values set below.",
+  "performanceAutoNote": "Tuned automatically per ROM — the manual values below are ignored.",
+  "presetWeak": "Weak device",
+  "presetMid": "Balanced",
+  "presetHigh": "High performance",
+  "presetCustom": "Custom",
+  "presetWeakDesc": "Low RAM/CPU use for entry-level phones; caps parallelism.",
+  "presetMidDesc": "Sensible balance of speed and resource use for most devices.",
+  "presetHighDesc": "Uses all CPU cores for fastest conversions on desktops/strong phones.",
+  "presetCustomDesc": "Use the individual values set below.",
+  "settingsAll": "All",
+  "settingsAuto": "Auto",
+  "settingsDefault": "Default",
+  "nszThreadsTitle": "Zstandard threads",
+  "nszThreadsDefault": "Default (cores - 2)",
+  "nszChunkTitle": "I/O chunk size",
+  "nszParallelTitle": "Parallel NCA compression",
+  "nszParallelSubtitle": "Compress multiple NCAs in parallel using isolates",
+  "nszBenchmarkTitle": "NSZ performance benchmark",
+  "nszBenchmarkSubtitle": "Test and compare NSZ compression settings",
+  "exportLogsTitle": "Export app logs",
+  "exportLogsSubtitle": "Export logs to help debug issues",
+  "logsExported": "Logs exported from {path}",
+  "@logsExported": {
+    "placeholders": {
+      "path": {
+        "type": "String"
+      }
+    }
+  },
+  "logsNone": "No logs available yet",
+  "creditsTitle": "Credits & Acknowledgments",
+  "creditsSubtitle": "View open source licenses",
+  "versionLabel": "Version {version}",
+  "@versionLabel": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
+  "versionLoading": "Version …",
+  "creditMame": "For the chdman utility used in CHD creation and extraction.",
+  "creditUniPatcher": "The ROM patcher module (IPS, UPS, BPS, APS, PPF, EBP, DPS, xdelta dispatch, checksums) is ported from UniPatcher.",
+  "creditNsz": "For the NSZ Python implementation used to design the Switch NSZ compressor.",
+  "creditXdelta": "For the xdelta delta compression format and reference implementation.",
+  "creditZstd": "For the Zstandard compression library used to compress NSZ archives.",
+  "creditB3ds": "For the b3DSDecrypt/Encrypt scripts upon which the 3DS decryption and encryption logic is based.",
+  "creditXdvdfs": "For the XDVDFS (Original Xbox disc image) format and packing conventions that the Xbox tab follows.",
+  "storageAccessTitle": "All-files storage access",
+  "storageAccessGranted": "Granted — the app can read and write ROMs anywhere on the device.",
+  "storageAccessRequired": "Required to read and write ROMs outside the app folder.",
+  "storageGranted": "Granted",
+  "storageGrant": "Grant",
+  "pickerInternalStorage": "Internal Storage",
+  "pickerRemovableStorage": "Removable Storage ({id})",
+  "@pickerRemovableStorage": {
+    "placeholders": {
+      "id": {
+        "type": "String"
+      }
+    }
+  },
+  "pickerPermissionDenied": "Permission denied — cannot read this folder.",
+  "pickerCouldNotOpen": "Could not open folder: {error}",
+  "@pickerCouldNotOpen": {
+    "placeholders": {
+      "error": {
+        "type": "String"
+      }
+    }
+  },
+  "pickerSelectStorage": "Select Storage",
+  "pickerDeselectAll": "Deselect All",
+  "pickerSelectAll": "Select All",
+  "pickerGoUp": "Go up",
+  "pickerNoVolumes": "No storage volumes found.",
+  "pickerNoFilesOfType": "No {types} files in this folder.",
+  "@pickerNoFilesOfType": {
+    "placeholders": {
+      "types": {
+        "type": "String"
+      }
+    }
+  },
+  "pickerFolderEmpty": "This folder is empty.",
+  "pickerSelectFolder": "Select this folder",
+  "pickerSelectCount": "Select ({count})",
+  "@pickerSelectCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  }
 }

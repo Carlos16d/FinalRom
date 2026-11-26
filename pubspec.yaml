@@ -41,6 +41,9 @@ dependencies:
   # FFI bindings to MAME's CHD (chdman) library, for CD CHD create/extract.
   chdman_ffi:
     path: packages/chdman_ffi
+  # Original Xbox disc images (XDVDFS / XISO): list, extract, create, trim.
+  xdvdfs_ffi:
+    path: packages/xdvdfs_ffi
   # FFI bindings to libzstd (streaming), used by the Switch NSZ feature.
   zstd_ffi:
     path: packages/zstd_ffi

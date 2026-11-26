@@ -878,6 +878,13 @@ packages:
       relative: true
     source: path
     version: "0.0.1"
+  xdvdfs_ffi:
+    dependency: "direct main"
+    description:
+      path: "packages/xdvdfs_ffi"
+      relative: true
+    source: path
+    version: "0.1.0"
   xdg_directories:
     dependency: transitive
     description:

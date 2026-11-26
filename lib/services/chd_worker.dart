@@ -38,6 +38,11 @@ class ChdParams {
   /// [ChdmanResult.errCancelled]. The cell must outlive the FFI call.
   final int cancelAddress;
 
+  /// Texts for the native result codes, supplied by the UI (an isolate has no
+  /// BuildContext, so it cannot localise anything itself). Codes that are not in
+  /// the map fall back to the English messages below.
+  final Map<int, String> messages;
+
   final SendPort sendPort;
 
   ChdParams({
@@ -50,6 +55,7 @@ class ChdParams {
     this.sourceIsDvd = false,
     this.progressAddress = 0,
     this.cancelAddress = 0,
+    this.messages = const {},
     required this.sendPort,
   });
 }
@@ -111,7 +117,7 @@ class ChdWorker {
         // Fetch the native detail right after the call (same thread) so the
         // generic code message carries the real chdman reason.
         final detail = chdmanLastError();
-        final message = _messageForCode(code);
+        final message = params.messages[code] ?? _messageForCode(code);
         params.sendPort.send(ChdResult(
           success: false,
           error: detail.isEmpty ? message : '$message: $detail',

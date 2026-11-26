@@ -265,6 +265,21 @@ void apply_num_processors(int num_processors) {
 #endif
 }
 
+// Final ROM: hand the encoder tuning to the codec layer. It is captured per
+// thread when the compressor group is built, so this must run on the calling
+// thread right before chd->create()/compress_begin() (and fully resets the
+// values on every call, so stale settings never leak between jobs).
+void apply_encoder_tuning(const chdman_options *options, chd_codec_type first_codec) {
+  if (!options) {
+    finalrom_chd_set_tuning(0, 0, 0, 0);
+    return;
+  }
+  const bool fast_primary = (first_codec == CHD_CODEC_ZSTD || first_codec == CHD_CODEC_CD_ZSTD);
+  const int probe = options->probe_permille > 0 ? options->probe_permille : 995;
+  finalrom_chd_set_tuning(options->zstd_level, options->lzma_level, options->adaptive,
+                          fast_primary ? 0 : probe);
+}
+
 int run_compression(chd_file_compressor &chd, volatile int *progress_permille,
                     volatile int *cancel_flag) {
   chd.compress_begin();
@@ -348,6 +363,7 @@ FFI_PLUGIN_EXPORT int chdman_create_cd_ex(const char *input_path, const char *ou
                                    ? static_cast<uint32_t>(requested_hunk)
                                    : cdrom_file::FRAMES_PER_HUNK * cdrom_file::FRAME_SIZE;
 
+    apply_encoder_tuning(options, compression[0]);
     auto chd = std::make_unique<chd_cd_compressor>(toc, track_info);
     err = chd->create(output_chd_path, uint64_t(totalsectors) * cdrom_file::FRAME_SIZE, hunk_size,
                       cdrom_file::FRAME_SIZE, compression);
@@ -425,6 +441,7 @@ FFI_PLUGIN_EXPORT int chdman_create_dvd_ex(const char *input_path, const char *o
     // The hunk must be a whole number of sectors; fall back to the default if not.
     if ((hunk_size % kDvdSectorSize) != 0) hunk_size = 2 * kDvdSectorSize;
 
+    apply_encoder_tuning(options, compression[0]);
     auto chd = std::make_unique<chd_rawfile_compressor>(*input_file, 0, input_size);
     err = chd->create(output_chd_path, input_size, hunk_size, kDvdSectorSize, compression);
     if (err) { set_last_error(err); return CHDMAN_FFI_ERR_OPEN_OUTPUT; }

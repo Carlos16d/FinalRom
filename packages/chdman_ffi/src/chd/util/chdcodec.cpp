@@ -19,9 +19,141 @@
 #include "lzma/C/LzmaEnc.h"
 
 #include <zlib.h>
+// Final ROM: the probe below needs ZSTD_c_literalCompressionMode (experimental API;
+// the zstd library is vendored and statically linked, so this is safe).
+#define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 
 #include <new>
+#include <vector>
+#include <cstring>
+#include <cmath>
+
+
+//**************************************************************************
+//  FINAL ROM ENCODER TUNING
+//
+//  Encoder-only knobs. Nothing in here changes the CHD v5 on-disk format:
+//  every file produced is still a regular CHD that chdman, MAME and the
+//  libchdr-based emulators read. The values are per thread and are captured
+//  when a compressor object is constructed, so concurrent jobs that use
+//  different presets never interfere with each other.
+//**************************************************************************
+
+namespace finalrom_chd {
+
+struct tuning
+{
+	int zstd_level = 0;      // 0 = stock (ZSTD_maxCLevel), else 1..22
+	int lzma_level = 0;      // 0 = stock (8), else 2..9
+	bool adaptive = false;   // probe + CD data-hunk shortcut
+	int probe_permille = 0;  // 0 = no probe
+};
+
+thread_local tuning t_tuning;
+
+// Estimated size, in bytes, of the hunk coded with an order-1 model whose context
+// is the top three bits of the previous byte: the same context LZMA's literal
+// coder uses (lc=3), so it measures what LZMA can gain without finding a single
+// match (smooth textures, PCM-like audio...). The MDL term (k/2 * log2 n per used
+// parameter) stops small or noisy hunks from looking compressible just because
+// the model overfits them.
+size_t order1_estimate(const uint8_t *p, uint32_t n)
+{
+	thread_local uint32_t counts[8][256];
+	uint32_t totals[8] = {};
+	std::memset(counts, 0, sizeof(counts));
+	unsigned prev = 0;
+	for (uint32_t i = 0; i < n; i++)
+	{
+		const unsigned c = p[i];
+		counts[prev >> 5][c]++;
+		totals[prev >> 5]++;
+		prev = c;
+	}
+	double bits = 0.0;
+	const double half_log_n = 0.5 * std::log2(double(n));
+	for (int ctx = 0; ctx < 8; ctx++)
+	{
+		if (!totals[ctx])
+			continue;
+		const double log_total = std::log2(double(totals[ctx]));
+		for (int sym = 0; sym < 256; sym++)
+		{
+			const uint32_t c = counts[ctx][sym];
+			if (c)
+				bits += double(c) * (log_total - std::log2(double(c))) + half_log_n;
+		}
+	}
+	return size_t(bits / 8.0);
+}
+
+struct probe_state
+{
+	ZSTD_CCtx *cctx = nullptr;
+	std::vector<uint8_t> out;
+	~probe_state() { if (cctx) ZSTD_freeCCtx(cctx); }
+};
+
+// True when neither a context model nor a fast LZ pass can shrink the hunk:
+// video / audio streams and encrypted payloads. Running LZMA on such a hunk is the
+// single most expensive thing the encoder can do and gains nothing, so it is
+// stored as is. The check is deliberately conservative: anything that either
+// estimate says is compressible still goes through the real codec.
+bool probe_incompressible(const uint8_t *src, uint32_t len, int permille)
+{
+	const uint64_t limit = uint64_t(len) * uint64_t(permille) / 1000;
+
+	// cheap first: can a context model (what LZMA's literal coder does) gain anything?
+	if (order1_estimate(src, len) < limit)
+		return false;
+
+	// then: can a fast LZ pass with Huffman-coded literals?
+	thread_local probe_state st;
+	if (!st.cctx)
+		st.cctx = ZSTD_createCCtx();
+	if (!st.cctx)
+		return false;
+	const size_t bound = ZSTD_compressBound(len);
+	if (st.out.size() < bound)
+		st.out.resize(bound);
+	// Level 1 skips Huffman-coding the literals by default, which makes it blind
+	// to data that is only compressible by entropy coding. Force it on.
+	ZSTD_CCtx_setParameter(st.cctx, ZSTD_c_compressionLevel, 1);
+	ZSTD_CCtx_setParameter(st.cctx, ZSTD_c_literalCompressionMode, ZSTD_ps_enable);
+	const size_t n = ZSTD_compress2(st.cctx, st.out.data(), st.out.size(), src, len);
+	if (ZSTD_isError(n))
+		return false;
+	return uint64_t(n) >= limit;
+}
+
+// True when every CD frame (2352 bytes of sector data + 96 of subcode) in the
+// hunk starts with the 12-byte raw-sector sync pattern, i.e. the hunk is data
+// sectors, not audio. For those the first codec (LZMA/zstd based) is the right
+// one; trying FLAC and Deflate as well only costs time. Hunks that are audio or
+// have no sync pattern (2048-byte tracks) are never shortcut.
+bool is_cd_data_hunk(const uint8_t *src, uint32_t len)
+{
+	static const uint8_t sync[12] = { 0x00,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x00 };
+	constexpr uint32_t frame = cdrom_file::FRAME_SIZE;
+	if (len < frame || (len % frame) != 0)
+		return false;
+	for (uint32_t off = 0; off < len; off += frame)
+		if (std::memcmp(src + off, sync, sizeof(sync)) != 0)
+			return false;
+	return true;
+}
+
+} // namespace finalrom_chd
+
+void finalrom_chd_set_tuning(int zstd_level, int lzma_level, int adaptive, int probe_permille)
+{
+	finalrom_chd::tuning &t = finalrom_chd::t_tuning;
+	t.zstd_level = (zstd_level >= 1 && zstd_level <= ZSTD_maxCLevel()) ? zstd_level : 0;
+	t.lzma_level = (lzma_level >= 2 && lzma_level <= 9) ? lzma_level : 0;
+	t.adaptive = adaptive != 0;
+	t.probe_permille = (adaptive && probe_permille >= 900 && probe_permille <= 1000) ? probe_permille : 0;
+}
 
 
 namespace {
@@ -118,6 +250,7 @@ public:
 private:
 	// internal state
 	ZSTD_CStream *          m_stream;
+	int                     m_level = 0;   // Final ROM: 0 = stock (max level)
 };
 
 
@@ -658,6 +791,12 @@ chd_compressor_group::chd_compressor_group(chd_file &chd, uint32_t compressor_li
 	, m_decompressed(m_hunkbytes)
 #endif
 {
+	// Final ROM: capture the adaptive-encoder settings of the creating thread
+	m_probe_permille = finalrom_chd::t_tuning.probe_permille;
+	m_adaptive = finalrom_chd::t_tuning.adaptive;
+	m_cd_group = (compressor_list[0] == CHD_CODEC_CD_LZMA) || (compressor_list[0] == CHD_CODEC_CD_ZLIB)
+			|| (compressor_list[0] == CHD_CODEC_CD_FLAC) || (compressor_list[0] == CHD_CODEC_CD_ZSTD);
+
 	// verify the compression types and initialize the codecs
 	for (int codecnum = 0; codecnum < std::size(m_compressor); codecnum++)
 	{
@@ -697,7 +836,23 @@ int8_t chd_compressor_group::find_best_compressor(const uint8_t *src, uint8_t *c
 	// determine best compression technique
 	complen = m_hunkbytes;
 	int8_t compression = -1;
-	for (int codecnum = 0; codecnum < std::size(m_compressor); codecnum++)
+
+	// Final ROM adaptive encoder (encoder-only; the file stays a standard CHD):
+	//  - store hunks that provably can't be compressed instead of running LZMA on them
+	//  - on raw CD data hunks, don't also try the FLAC/Deflate composites
+	size_t trycount = std::size(m_compressor);
+	if (m_adaptive)
+	{
+		if (m_probe_permille && finalrom_chd::probe_incompressible(src, m_hunkbytes, m_probe_permille))
+		{
+			memcpy(compressed, src, m_hunkbytes);
+			return -1;
+		}
+		if (m_cd_group && finalrom_chd::is_cd_data_hunk(src, m_hunkbytes))
+			trycount = 1;
+	}
+
+	for (size_t codecnum = 0; codecnum < trycount; codecnum++)
 		if (m_compressor[codecnum])
 		{
 			// attempt to compress, swallowing errors
@@ -996,6 +1151,9 @@ chd_zstd_compressor::chd_zstd_compressor(chd_file &chd, uint32_t hunkbytes, bool
 	// convert errors
 	if (!m_stream)
 		throw std::bad_alloc();
+
+	// Final ROM: capture the requested level (the level is not stored in the file)
+	m_level = finalrom_chd::t_tuning.zstd_level;
 }
 
 
@@ -1017,7 +1175,7 @@ chd_zstd_compressor::~chd_zstd_compressor()
 uint32_t chd_zstd_compressor::compress(const uint8_t *src, uint32_t srclen, uint8_t *dest)
 {
 	// reset the compressor
-	auto result = ZSTD_initCStream(m_stream, ZSTD_maxCLevel());
+	auto result = ZSTD_initCStream(m_stream, m_level > 0 ? m_level : ZSTD_maxCLevel());
 	if (ZSTD_isError(result))
 		throw std::error_condition(chd_file::error::COMPRESSION_ERROR);
 
@@ -1211,6 +1369,24 @@ chd_lzma_compressor::chd_lzma_compressor(chd_file &chd, uint32_t hunkbytes, bool
 {
 	// initialize the properties
 	configure_properties(m_props, hunkbytes);
+
+	// Final ROM: optionally change only the encoder effort (algo/fb/mc/btMode).
+	// The decoder re-derives lc/lp/pb/dictSize from the stock level-8 properties,
+	// so those are kept exactly and the stream stays decodable by any CHD reader.
+	const int level = finalrom_chd::t_tuning.lzma_level;
+	if (level >= 2 && level <= 9 && level != 8)
+	{
+		CLzmaEncProps tuned;
+		LzmaEncProps_Init(&tuned);
+		tuned.level = level;
+		tuned.reduceSize = hunkbytes;
+		LzmaEncProps_Normalize(&tuned);
+		tuned.dictSize = m_props.dictSize;
+		tuned.lc = m_props.lc;
+		tuned.lp = m_props.lp;
+		tuned.pb = m_props.pb;
+		m_props = tuned;
+	}
 }
 
 

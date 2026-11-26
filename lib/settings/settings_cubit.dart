@@ -1,6 +1,7 @@
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'app_settings.dart';
+import 'chd_profile.dart';
 import 'performance_preset.dart';
 
 class SettingsCubit extends Cubit<AppSettings> {
@@ -29,6 +30,13 @@ class SettingsCubit extends Cubit<AppSettings> {
       chdCodecs: prefs.getString('chdCodecs') ?? defaults.chdCodecs,
       chdNumProcessors: prefs.getInt('chdNumProcessors') ?? defaults.chdNumProcessors,
       chdHunkBytes: prefs.getInt('chdHunkBytes') ?? defaults.chdHunkBytes,
+      // Profiles replaced the old codec/hunk fields; keep a saved "Custom"
+      // performance tier working by mapping it to the custom CHD profile.
+      chdProfile: ChdProfile.values[(prefs.getInt('chdProfile') ??
+              (prefs.getInt('performancePreset') == PerformancePreset.custom.index
+                  ? ChdProfile.custom.index
+                  : defaults.chdProfile.index))
+          .clamp(0, ChdProfile.values.length - 1)],
       nszThreadCount: prefs.getInt('nszThreadCount') ?? defaults.nszThreadCount,
       nszChunkSizeMB: prefs.getInt('nszChunkSizeMB') ?? defaults.nszChunkSizeMB,
       nszParallel: prefs.getBool('nszParallel') ?? defaults.nszParallel,
@@ -60,6 +68,7 @@ class SettingsCubit extends Cubit<AppSettings> {
       _prefs.setString('chdCodecs', newSettings.chdCodecs),
       _prefs.setInt('chdNumProcessors', newSettings.chdNumProcessors),
       _prefs.setInt('chdHunkBytes', newSettings.chdHunkBytes),
+      _prefs.setInt('chdProfile', newSettings.chdProfile.index),
       _prefs.setInt('nszThreadCount', newSettings.nszThreadCount),
       _prefs.setInt('nszChunkSizeMB', newSettings.nszChunkSizeMB),
       _prefs.setBool('nszParallel', newSettings.nszParallel),

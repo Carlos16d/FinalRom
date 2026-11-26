@@ -36,6 +36,7 @@ class HomeScreen extends StatelessWidget {
             title: Text(loc.appTitle),
             actions: [
               IconButton(
+                tooltip: loc.settingsTitle,
                 icon: const Icon(Icons.settings),
                 onPressed: () => context.push('/settings'),
               ),
@@ -68,6 +69,11 @@ class HomeScreen extends StatelessWidget {
                           icon: const Icon(Icons.album_outlined),
                           selectedIcon: const Icon(Icons.album),
                           label: Text(loc.tabChd),
+                        ),
+                        NavigationRailDestination(
+                          icon: const Icon(Icons.sports_esports_outlined),
+                          selectedIcon: const Icon(Icons.sports_esports),
+                          label: Text(loc.tabXbox),
                         ),
                         // NavigationRailDestination(
                         //   icon: const Icon(Icons.folder_zip_outlined),
@@ -111,6 +117,11 @@ class HomeScreen extends StatelessWidget {
                       icon: const Icon(Icons.album_outlined),
                       selectedIcon: const Icon(Icons.album),
                       label: loc.tabChd,
+                    ),
+                    NavigationDestination(
+                      icon: const Icon(Icons.sports_esports_outlined),
+                      selectedIcon: const Icon(Icons.sports_esports),
+                      label: loc.tabXbox,
                     ),
                     // NavigationDestination(
                     //   icon: const Icon(Icons.folder_zip_outlined),

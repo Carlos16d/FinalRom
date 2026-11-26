@@ -38,6 +38,15 @@ final class _ChdmanOptionsNative extends Struct {
   external int hunkBytes;
   @Int32()
   external int force;
+  // Final ROM encoder tuning (see `chdman_options` in src/chdman_ffi.h).
+  @Int32()
+  external int zstdLevel;
+  @Int32()
+  external int lzmaLevel;
+  @Int32()
+  external int adaptive;
+  @Int32()
+  external int probePermille;
 }
 
 typedef _ChdmanCreateCdExNative = Int32 Function(
@@ -150,11 +159,33 @@ class ChdOptions {
   /// Overwrite existing output files instead of failing.
   final bool force;
 
+  /// Zstandard level (1..22) for the `zstd`/`cdzs` codecs. 0 keeps MAME's fixed
+  /// level 22, which is very slow. The level is not stored in the file, so any
+  /// value stays readable by every CHD reader that supports zstd.
+  final int zstdLevel;
+
+  /// LZMA effort (2..9) for `lzma`/`cdlz`. 0 keeps MAME's fixed level 8. Only the
+  /// encoder effort changes, so the files stay standard CHD.
+  final int lzmaLevel;
+
+  /// Enables the adaptive encoder: hunks that cannot be compressed (video/audio
+  /// streams) are stored without running the slow codec, and raw CD data hunks
+  /// skip the FLAC/Deflate composites. The output is a regular CHD v5 file.
+  final bool adaptive;
+
+  /// Adaptive: ratio (per 1000) from which a hunk counts as incompressible.
+  /// 0 keeps the native default (995).
+  final int probePermille;
+
   const ChdOptions({
     this.codecs,
     this.numProcessors = 0,
     this.hunkBytes = 0,
     this.force = false,
+    this.zstdLevel = 0,
+    this.lzmaLevel = 0,
+    this.adaptive = false,
+    this.probePermille = 0,
   });
 }
 
@@ -184,7 +215,11 @@ Pointer<_ChdmanOptionsNative> _allocOptions(ChdOptions options) {
     ..codecs = hasCodecs ? options.codecs!.toNativeUtf8() : nullptr
     ..numProcessors = options.numProcessors
     ..hunkBytes = options.hunkBytes
-    ..force = options.force ? 1 : 0;
+    ..force = options.force ? 1 : 0
+    ..zstdLevel = options.zstdLevel
+    ..lzmaLevel = options.lzmaLevel
+    ..adaptive = options.adaptive ? 1 : 0
+    ..probePermille = options.probePermille;
   return optionsPtr;
 }
 

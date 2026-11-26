@@ -9,7 +9,12 @@ accounts, no servers, and no internet connection required.
 - **3DS (.3ds / CCI)** - Decrypt and re-encrypt 3DS ROMs.
 - **Switch** - Compress and decompress NSP/NSZ and XCI/XCZ files, and merge or
   unmerge multi-content packages.
-- **CHD** - Compress disc images to CHD and extract them back.
+- **CHD** - Compress disc images to CHD and extract them back. Four compression
+  profiles (Turbo, Fast, Compact, Standard) make it several times faster than the
+  stock `chdman` with a smaller file; see [docs/CHD_DESEMPENHO.md](docs/CHD_DESEMPENHO.md).
+- **Xbox** - Original Xbox disc images (XISO): shrink a Redump dump to a lean
+  XISO, extract the game files, or build an XISO from a folder; see
+  [docs/XBOX.md](docs/XBOX.md).
 - **Patching** - Apply ROM patches in common formats, including IPS, UPS, BPS,
   APS, PPF, EBP, DPS, and xdelta.
 - **Hashing** - Verify your files with checksum hashing.
@@ -30,6 +35,11 @@ https://github.com/user-attachments/assets/a8ea9270-d594-4aa4-9a1d-814d2031dcf9
 - Final ROM does not include, distribute, or download any game files or
   encryption keys. You must supply your own.
 
+## Languages
+
+English, Portuguese (Brazil), Spanish, French, Japanese and Arabic. A Portuguese
+README is available in [README.pt-BR.md](README.pt-BR.md).
+
 ## Platforms
 
 Final ROM currently builds and runs on Android, iOS, Windows, macOS, and Linux.
@@ -38,7 +48,7 @@ It does not run in a web browser, because it works with local files.
 ## Building and running
 
 Final ROM is a Flutter app with native FFI plugins (`chdman_ffi`, `xdelta3_ffi`,
-`zstd_ffi`) for CHD, xdelta, and Zstandard support. Their native sources are
+`zstd_ffi`, `xdvdfs_ffi`) for CHD, xdelta, Zstandard, and Xbox disc image support. Their native sources are
 already vendored in `final_rom/packages/`, so a normal Flutter build picks
 them up automatically.
 
@@ -129,6 +139,8 @@ Final ROM builds on the work of several open source projects:
   implementation.
 - **[xdelta](https://github.com/jmacd/xdelta)** (Joshua MacDonald) - the
   xdelta3 delta-compression library used for xdelta patches.
+- **[xdvdfs](https://github.com/antangelo/xdvdfs)** (antangelo, MIT) - the
+  XDVDFS format details and packing conventions that the Xbox tab follows.
 - **[b3DS](https://github.com/b1k/b3DS)** (b1k and DemonKingSwarn) - the
   3DS decryption/encryption logic is ported from the b3DSDecrypt/b3DSEncrypt
   scripts.

@@ -40,6 +40,22 @@ typedef struct chdman_options {
   int hunk_bytes;
   /* Non-zero overwrites existing output files instead of failing. */
   int force;
+
+  /* ---- Final ROM encoder tuning (optional; 0 = stock chdman behaviour) ----
+   * All of these only change HOW the encoder works. The output is a regular
+   * CHD v5 file, readable by chdman, MAME and libchdr-based emulators. */
+  /* 1..22: Zstandard level for the "zstd"/"cdzs" codecs. 0 = MAME's fixed 22. */
+  int zstd_level;
+  /* 2..9: LZMA effort for "lzma"/"cdlz". 0 = MAME's fixed 8. */
+  int lzma_level;
+  /* Non-zero enables the adaptive encoder: hunks that neither a context model
+   * nor a fast LZ pass can shrink (video/audio streams) are stored without
+   * running the slow codec, and raw CD data hunks skip the FLAC/Deflate
+   * composites. */
+  int adaptive;
+  /* adaptive: ratio (per 1000) at/above which a hunk counts as incompressible.
+   * 0 = 995; accepted range 900..1000. Unused when the first codec is zstd/cdzs. */
+  int probe_permille;
 } chdman_options;
 
 /* Progress is reported by writing 0..1000 (per-mille complete) into the int

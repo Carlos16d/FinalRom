@@ -6,6 +6,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '../settings/app_settings.dart';
+import '../settings/chd_profile.dart';
 import '../settings/performance_preset.dart';
 import '../settings/settings_cubit.dart';
 import '../services/file_service.dart';
@@ -14,6 +15,7 @@ import 'package:final_rom/l10n/app_localizations.dart';
 import 'package:go_router/go_router.dart';
 import 'android_file_picker.dart';
 import 'widgets/dialogs.dart';
+import 'chd_profile_text.dart';
 
 /// Sentinel selected in the codec dropdown to open a free-text editor.
 const String _customCodecKey = '__chd_custom__';
@@ -35,6 +37,7 @@ const Map<String, String> _supportedLanguages = {
   'es': 'Español',
   'fr': 'Français',
   'ja': '日本語',
+  'pt': 'Português',
 };
 
 const Map<String, int> _presetColors = {
@@ -79,11 +82,11 @@ class SettingsScreen extends StatelessWidget {
               child: ListView(
                 padding: const EdgeInsets.all(16.0),
                 children: [
-                  const Padding(
-                    padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
                     child: Text(
-                      'Appearance & Localization',
-                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                      loc.settingsGroupAppearance,
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
                     ),
                   ),
                   ListTile(
@@ -127,8 +130,8 @@ class SettingsScreen extends StatelessWidget {
                     ),
                   ),
                   ListTile(
-                    title: const Text('Theme Accent Color'),
-                    subtitle: const Text('Choose a custom seed color for the app theme'),
+                    title: Text(loc.accentColorTitle),
+                    subtitle: Text(loc.accentColorSubtitle),
                   ),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
@@ -185,11 +188,11 @@ class SettingsScreen extends StatelessWidget {
                     onChanged: (val) => cubit.updateSettings(settings.copyWith(dynamicColor: val)),
                   ),
                   const Divider(height: 32),
-                  const Padding(
-                    padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
                     child: Text(
-                      'Processing Options',
-                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                      loc.settingsGroupProcessing,
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
                     ),
                   ),
                   if (FileService.supportsInPlace) ...[
@@ -272,20 +275,20 @@ class SettingsScreen extends StatelessWidget {
                     ),
                   ),
                   const Divider(height: 32),
-                  const Padding(
-                    padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
                     child: Text(
-                      'Performance',
-                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                      loc.settingsGroupPerformance,
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
                     ),
                   ),
                   ListTile(
-                    title: const Text('Performance preset'),
+                    title: Text(loc.performancePresetTitle),
                     subtitle: Text(
                       settings.performancePreset == PerformancePreset.custom
-                          ? 'Using the individual values set below.'
-                          : '${settings.performancePreset.description}\n'
-                                'Tuned automatically per ROM — the manual values below are ignored.',
+                          ? loc.performanceCustomNote
+                        : '${_presetDescription(loc, settings.performancePreset)}\n'
+                            '${loc.performanceAutoNote}',
                     ),
                     isThreeLine: settings.performancePreset != PerformancePreset.custom,
                     trailing: _buildDropdown<PerformancePreset>(
@@ -296,7 +299,7 @@ class SettingsScreen extends StatelessWidget {
                           .map(
                             (preset) => DropdownMenuEntry<PerformancePreset>(
                               value: preset,
-                              label: preset.label,
+                              label: _presetLabel(loc, preset),
                             ),
                           )
                           .toList(),
@@ -308,11 +311,11 @@ class SettingsScreen extends StatelessWidget {
                     ),
                   ),
                   const Divider(height: 32),
-                  const Padding(
-                    padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
                     child: Text(
-                      '3DS Options',
-                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                      loc.settingsGroup3ds,
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
                     ),
                   ),
                   _lockable(
@@ -356,11 +359,11 @@ class SettingsScreen extends StatelessWidget {
                     onChanged: (val) => cubit.updateSettings(settings.copyWith(trimPadding: val)),
                   ),
                   const Divider(height: 32),
-                  const Padding(
-                    padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
                     child: Text(
-                      'Patcher Options',
-                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                      loc.settingsGroupPatcher,
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
                     ),
                   ),
                   SwitchListTile(
@@ -371,17 +374,34 @@ class SettingsScreen extends StatelessWidget {
                         cubit.updateSettings(settings.copyWith(ignoreChecksum: val)),
                   ),
                   const Divider(height: 32),
-                  const Padding(
-                    padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
                     child: Text(
-                      'CHD Options',
-                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                      loc.settingsGroupChd,
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                    ),
+                  ),
+                  ListTile(
+                    title: Text(loc.chdProfileTitle),
+                    subtitle: Text(chdProfileDescription(loc, settings.chdProfile)),
+                    isThreeLine: true,
+                    trailing: _buildDropdown<ChdProfile>(
+                      context: context,
+                      initialSelection: settings.chdProfile,
+                      width: 200,
+                      entries: [
+                        for (final profile in ChdProfile.values)
+                          DropdownMenuEntry<ChdProfile>(value: profile, label: chdProfileName(loc, profile)),
+                      ],
+                      onSelected: (val) {
+                        if (val != null) cubit.updateSettings(settings.copyWith(chdProfile: val));
+                      },
                     ),
                   ),
                   _lockable(
-                    locked: tuningLocked,
+                    locked: tuningLocked || settings.chdProfile != ChdProfile.custom,
                     child: ListTile(
-                      title: const Text('Compression codecs'),
+                      title: Text(loc.chdCodecsTitle),
                       subtitle: Text(effective.chdCodecs),
                       trailing: _buildDropdown<String>(
                         context: context,
@@ -391,9 +411,9 @@ class SettingsScreen extends StatelessWidget {
                         width: 220,
                         entries: [
                           ..._chdCodecPresets.entries.map(
-                            (e) => DropdownMenuEntry(value: e.key, label: e.value),
+                            (e) => DropdownMenuEntry(value: e.key, label: _chdCodecLabel(loc, e.key)),
                           ),
-                          const DropdownMenuEntry(value: _customCodecKey, label: 'Custom…'),
+                          DropdownMenuEntry(value: _customCodecKey, label: loc.chdCodecCustom),
                         ],
                         onSelected: (val) {
                           if (val == null) return;
@@ -409,11 +429,11 @@ class SettingsScreen extends StatelessWidget {
                   _lockable(
                     locked: tuningLocked,
                     child: ListTile(
-                      title: const Text('CPU threads (-np)'),
+                      title: Text(loc.chdThreadsTitle),
                       subtitle: Text(
                         effective.chdNumProcessors == 0
-                            ? 'All available cores'
-                            : '${effective.chdNumProcessors} thread(s)',
+                            ? loc.chdThreadsAll
+                            : loc.chdThreadsCount(effective.chdNumProcessors),
                       ),
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
@@ -430,7 +450,7 @@ class SettingsScreen extends StatelessWidget {
                           ),
                           Text(
                             effective.chdNumProcessors == 0
-                                ? 'All'
+                                ? loc.settingsAll
                                 : '${effective.chdNumProcessors}',
                             style: Theme.of(context).textTheme.titleMedium,
                           ),
@@ -449,32 +469,34 @@ class SettingsScreen extends StatelessWidget {
                     ),
                   ),
                   _lockable(
-                    locked: tuningLocked,
+                    locked: tuningLocked || settings.chdProfile != ChdProfile.custom,
                     child: ListTile(
-                      title: const Text('Hunk size (-hs)'),
+                      title: Text(loc.chdHunkSizeTitle),
                       subtitle: Text(
-                        effective.chdHunkBytes == 0 ? 'Default' : '${effective.chdHunkBytes} bytes',
+                        effective.chdHunkBytes == 0
+                            ? loc.settingsDefault
+                            : loc.chdHunkBytesValue(effective.chdHunkBytes),
                       ),
                       trailing: const Icon(Icons.edit),
                       onTap: () => _editChdHunk(context, cubit, settings),
                     ),
                   ),
                   const Divider(height: 32),
-                  const Padding(
-                    padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
                     child: Text(
-                      'Switch Options',
-                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                      loc.settingsGroupSwitch,
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
                     ),
                   ),
                   _lockable(
                     locked: tuningLocked,
                     child: ListTile(
-                      title: const Text('Zstandard threads'),
+                      title: Text(loc.nszThreadsTitle),
                       subtitle: Text(
                         effective.nszThreadCount == 0
-                            ? 'Default (cores - 2)'
-                            : '${effective.nszThreadCount} thread(s)',
+                            ? loc.nszThreadsDefault
+                            : loc.chdThreadsCount(effective.nszThreadCount),
                       ),
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
@@ -488,7 +510,8 @@ class SettingsScreen extends StatelessWidget {
                                 : null,
                           ),
                           Text(
-                            effective.nszThreadCount == 0 ? 'Auto' : '${effective.nszThreadCount}',
+                            effective.nszThreadCount == 0 ? loc.settingsAuto
+                                : '${effective.nszThreadCount}',
                             style: Theme.of(context).textTheme.titleMedium,
                           ),
                           IconButton(
@@ -506,7 +529,7 @@ class SettingsScreen extends StatelessWidget {
                   _lockable(
                     locked: tuningLocked,
                     child: ListTile(
-                      title: const Text('I/O Chunk Size'),
+                      title: Text(loc.nszChunkTitle),
                       subtitle: Text('${effective.nszChunkSizeMB} MB'),
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
@@ -538,8 +561,8 @@ class SettingsScreen extends StatelessWidget {
                   _lockable(
                     locked: tuningLocked,
                     child: ListTile(
-                      title: const Text('Parallel NCA Compression'),
-                      subtitle: const Text('Compress multiple NCAs in parallel using isolates'),
+                      title: Text(loc.nszParallelTitle),
+                      subtitle: Text(loc.nszParallelSubtitle),
                       trailing: Switch(
                         value: effective.nszParallel,
                         onChanged: (val) =>
@@ -548,23 +571,23 @@ class SettingsScreen extends StatelessWidget {
                     ),
                   ),
                   ListTile(
-                    title: const Text('NSZ Performance Benchmark'),
-                    subtitle: const Text('Test and compare NSZ compression settings'),
+                    title: Text(loc.nszBenchmarkTitle),
+                    subtitle: Text(loc.nszBenchmarkSubtitle),
                     trailing: const Icon(Icons.speed),
                     onTap: () => context.push('/nsz_benchmark'),
                   ),
                   const Divider(height: 32),
-                  const Padding(
-                    padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
                     child: Text(
-                      'System & About',
-                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                      loc.settingsGroupSystem,
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
                     ),
                   ),
                   if (Platform.isAndroid) const _StoragePermissionTile(),
                   ListTile(
-                    title: const Text('Export App Logs'),
-                    subtitle: const Text('Export logs to help debug issues'),
+                    title: Text(loc.exportLogsTitle),
+                    subtitle: Text(loc.exportLogsSubtitle),
                     trailing: const Icon(Icons.download),
                     onTap: () async {
                       final path = await LoggerService.instance.getLogFilePath();
@@ -573,7 +596,7 @@ class SettingsScreen extends StatelessWidget {
                         if (context.mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(
-                              content: Text('Logs exported from $path'),
+                              content: Text(loc.logsExported(path)),
                               duration: const Duration(seconds: 5),
                             ),
                           );
@@ -581,9 +604,9 @@ class SettingsScreen extends StatelessWidget {
                       } else {
                         if (context.mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                              content: Text('No logs available yet'),
-                              duration: Duration(seconds: 5),
+                            SnackBar(
+                  content: Text(loc.logsNone),
+                  duration: const Duration(seconds: 5),
                             ),
                           );
                         }
@@ -607,8 +630,8 @@ class SettingsScreen extends StatelessWidget {
                     },
                   ),
                   ListTile(
-                    title: const Text('Credits & Acknowledgments'),
-                    subtitle: const Text('View open source licenses'),
+                    title: Text(loc.creditsTitle),
+                    subtitle: Text(loc.creditsSubtitle),
                     trailing: const Icon(Icons.info_outline),
                     onTap: () => _showCreditsDialog(context),
                   ),
@@ -626,9 +649,9 @@ class SettingsScreen extends StatelessWidget {
                           future: PackageInfo.fromPlatform(),
                           builder: (context, snapshot) {
                             if (snapshot.hasData) {
-                              return Text('Version ${snapshot.data!.version}');
+                              return Text(loc.versionLabel(snapshot.data!.version));
                             }
-                            return const Text('Version ...');
+                            return Text(loc.versionLoading);
                           },
                         ),
                         const SizedBox(height: 8),
@@ -687,6 +710,46 @@ class SettingsScreen extends StatelessWidget {
     );
   }
 
+  String _presetLabel(AppLocalizations loc, PerformancePreset preset) {
+    switch (preset) {
+      case PerformancePreset.weak:
+        return loc.presetWeak;
+      case PerformancePreset.mid:
+        return loc.presetMid;
+      case PerformancePreset.high:
+        return loc.presetHigh;
+      case PerformancePreset.custom:
+        return loc.presetCustom;
+    }
+  }
+
+  String _presetDescription(AppLocalizations loc, PerformancePreset preset) {
+    switch (preset) {
+      case PerformancePreset.weak:
+        return loc.presetWeakDesc;
+      case PerformancePreset.mid:
+        return loc.presetMidDesc;
+      case PerformancePreset.high:
+        return loc.presetHighDesc;
+      case PerformancePreset.custom:
+        return loc.presetCustomDesc;
+    }
+  }
+
+  /// Label of a built-in codec preset in the CHD codec dropdown.
+  String _chdCodecLabel(AppLocalizations loc, String codecs) {
+    switch (codecs) {
+      case 'cdlz,cdzl,cdfl':
+        return loc.chdCodecBest;
+      case 'cdzl,cdfl':
+        return loc.chdCodecFastest;
+      case 'cdzs,cdfl':
+        return loc.chdCodecZstd;
+      default:
+        return codecs;
+    }
+  }
+
   String _getConflictText(ConflictBehavior behavior, AppLocalizations loc) {
     switch (behavior) {
       case ConflictBehavior.ask:
@@ -743,10 +806,11 @@ class SettingsScreen extends StatelessWidget {
   }
 
   void _showCreditsDialog(BuildContext context) {
+    final loc = AppLocalizations.of(context)!;
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Credits & Acknowledgments'),
+        title: Text(loc.creditsTitle),
         content: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -755,47 +819,52 @@ class SettingsScreen extends StatelessWidget {
               _buildCreditTile(
                 context: ctx,
                 title: 'MAME',
-                subtitle: 'For the chdman utility used in CHD creation and extraction.',
+                subtitle: loc.creditMame,
                 url: 'https://mamedev.org',
               ),
               _buildCreditTile(
                 context: ctx,
                 title: 'UniPatcher (btimofeev)',
                 subtitle:
-                    'The ROM patcher module (IPS, UPS, BPS, APS, PPF, EBP, DPS, xdelta '
-                    'dispatch, checksums) is ported from UniPatcher.',
+                    loc.creditUniPatcher,
                 url: 'https://github.com/btimofeev/UniPatcher',
               ),
               _buildCreditTile(
                 context: ctx,
                 title: 'NSZ (nicoboss)',
                 subtitle:
-                    'For the NSZ Python implementation used to design the Switch NSZ compressor.',
+                    loc.creditNsz,
                 url: 'https://github.com/nicoboss/nsz',
               ),
               _buildCreditTile(
                 context: ctx,
                 title: 'xdelta (jmacd)',
-                subtitle: 'For the xdelta delta compression format and reference implementation.',
+                subtitle: loc.creditXdelta,
                 url: 'https://github.com/jmacd/xdelta',
               ),
               _buildCreditTile(
                 context: ctx,
                 title: 'zstd (Meta Platforms)',
-                subtitle: 'For the Zstandard compression library used to compress NSZ archives.',
+                subtitle: loc.creditZstd,
                 url: 'https://github.com/facebook/zstd',
+              ),
+              _buildCreditTile(
+                context: ctx,
+                title: 'xdvdfs (antangelo)',
+                subtitle: loc.creditXdvdfs,
+                url: 'https://github.com/antangelo/xdvdfs',
               ),
               _buildCreditTile(
                 context: ctx,
                 title: 'b3DS (b1k & DemonKingSwarn)',
                 subtitle:
-                    'For the b3DSDecrypt/Encrypt scripts upon which the 3DS decryption and encryption logic is based.',
+                    loc.creditB3ds,
                 url: 'https://github.com/b1k/b3DS\nhttps://github.com/DemonKingSwarn/b3DS',
               ),
             ],
           ),
         ),
-        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close'))],
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: Text(loc.btnClose))],
       ),
     );
   }
@@ -898,18 +967,19 @@ class _StoragePermissionTileState extends State<_StoragePermissionTile>
 
   @override
   Widget build(BuildContext context) {
+    final loc = AppLocalizations.of(context)!;
     return ListTile(
-      title: const Text('All-files storage access'),
+      title: Text(loc.storageAccessTitle),
       subtitle: Text(
         _granted
-            ? 'Granted — the app can read and write ROMs anywhere on the device.'
-            : 'Required to read and write ROMs outside the app folder.',
+            ? loc.storageAccessGranted
+            : loc.storageAccessRequired,
       ),
       trailing: FilledButton.icon(
         // Disabled once granted (and while the initial status check runs).
         onPressed: _granted || _checking ? null : _requestPermission,
         icon: Icon(_granted ? Icons.check_circle : Icons.folder_special),
-        label: Text(_granted ? 'Granted' : 'Grant'),
+        label: Text(_granted ? loc.storageGranted : loc.storageGrant),
       ),
     );
   }

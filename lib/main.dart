@@ -16,6 +16,7 @@ import 'blocs/batch_bloc.dart';
 import 'blocs/patcher_bloc.dart';
 import 'blocs/hasher_bloc.dart';
 import 'blocs/chd_bloc.dart';
+import 'blocs/xbox_bloc.dart';
 import 'blocs/archive_bloc.dart';
 import 'blocs/nsp_merge_bloc.dart';
 import 'blocs/nsp_unmerge_bloc.dart';
@@ -58,6 +59,7 @@ void main() {
           BlocProvider<PatcherBloc>(create: (_) => PatcherBloc()),
           BlocProvider<HasherBloc>(create: (_) => HasherBloc()),
           BlocProvider<ChdBloc>(create: (_) => ChdBloc()),
+          BlocProvider<XboxBloc>(create: (_) => XboxBloc()),
           // BlocProvider<ArchiveBloc>(create: (_) => ArchiveBloc()),
           BlocProvider<NspMergeBloc>(create: (_) => NspMergeBloc()),
           BlocProvider<NspUnmergeBloc>(create: (_) => NspUnmergeBloc()),

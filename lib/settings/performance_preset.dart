@@ -150,7 +150,9 @@ final Map<PerformancePreset, _TierBudget> _budgets = {
     compressionLevel: 12,
   ),
   PerformancePreset.mid: _TierBudget(
-    chdNumProcessors: (cores) => (cores ~/ 2).clamp(2, 8),
+    // Balanced leaves one core free for the UI; chdman's own default (all
+    // logical cores) is what makes the compression fast.
+    chdNumProcessors: (cores) => (cores - 1).clamp(2, 16),
     threeDsParallelism: (cores) => cores.clamp(2, 4),
     nszMaxConcurrentNcas: (cores) => cores.clamp(2, 4),
     nszChunkSizeMB: 2,

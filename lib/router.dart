@@ -5,6 +5,7 @@ import 'ui/three_ds_tab.dart';
 import 'ui/patcher_tab.dart';
 import 'ui/hasher_tab.dart';
 import 'ui/chd_tab.dart';
+import 'ui/xbox_tab.dart';
 import 'ui/archive_tab.dart';
 import 'ui/switch_tab.dart';
 import 'ui/settings_screen.dart';
@@ -47,6 +48,14 @@ final appRouter = GoRouter(
             GoRoute(
               path: '/chd',
               builder: (context, state) => const ChdTab(),
+            ),
+          ],
+        ),
+        StatefulShellBranch(
+          routes: [
+            GoRoute(
+              path: '/xbox',
+              builder: (context, state) => const XboxTab(),
             ),
           ],
         ),
