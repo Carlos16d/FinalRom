@@ -21,7 +21,9 @@ jobs:
       - name: Instalar dependencias
         run: flutter pub get
       - name: Atualizar Gradle Wrapper para 9.3.1
-        run: sed -i 's/gradle-8.14.0/gradle-9.3.1/g' android/gradle/wrapper/gradle-wrapper.properties
+        run: |
+          sed -i 's/8\.14\(\.0\)\?/9.3.1/g' android/gradle/wrapper/gradle-wrapper.properties
+          cat android/gradle/wrapper/gradle-wrapper.properties
       - name: Compilar APK Release
         run: flutter build apk --release
       - name: Upload APK
