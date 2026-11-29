@@ -82,8 +82,8 @@ Java_com_yasome_finalrom_chd_FastchdNative_nativeRun(
     char msg[8192];
     memset(msg, 0, sizeof(msg));
     const int rc = fchd_ffi_run(&opt, in.p, out.p, aux.p,
-                                reinterpret_cast<int*>(&g_progress_cell),
-                                reinterpret_cast<int*>(&g_cancel_cell),
+                                const_cast<int*>(&g_progress_cell),
+                                const_cast<int*>(&g_cancel_cell),
                                 msg, sizeof(msg) - 1);
 
     if (jMsg) {
