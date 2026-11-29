@@ -5,8 +5,12 @@
 
 namespace {
 
-static volatile int g_progress_cell = 0;
-static volatile int g_cancel_cell = 0;
+// Single shared job state. The Kotlin side polls nativeGetProgress() while the
+// encoder runs; nativeRequestCancel() flips the cancel flag the engine checks
+// between hunks. No cross-thread racing correctness requirement beyond the
+// flag itself, so plain int cells are enough.
+static int g_progress_cell = 0;
+static int g_cancel_cell = 0;
 
 struct UtfChars {
     JNIEnv* env;
@@ -48,6 +52,8 @@ Java_com_yasome_finalrom_chd_FastchdNative_nativeRun(
         jint gate, jint dedup, jint sha1, jstring jPlatform,
         jbyteArray jMsg) {
 
+    // The Kotlin arrays are kept for API compatibility but the live state lives
+    // in g_progress_cell / g_cancel_cell, which are readable while the job runs.
     (void)jProgress;
     (void)jCancel;
 
@@ -82,8 +88,8 @@ Java_com_yasome_finalrom_chd_FastchdNative_nativeRun(
     char msg[8192];
     memset(msg, 0, sizeof(msg));
     const int rc = fchd_ffi_run(&opt, in.p, out.p, aux.p,
-                                const_cast<int*>(&g_progress_cell),
-                                const_cast<int*>(&g_cancel_cell),
+                                &g_progress_cell,
+                                &g_cancel_cell,
                                 msg, sizeof(msg) - 1);
 
     if (jMsg) {

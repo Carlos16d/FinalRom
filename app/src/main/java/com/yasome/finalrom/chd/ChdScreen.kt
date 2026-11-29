@@ -21,6 +21,7 @@ import com.yasome.finalrom.ui.GlassSurface
 import kotlinx.coroutines.*
 import java.io.File
 
+// Only one workflow is exposed: Perfil 2 "fast" (profile 2) from fastchd.
 enum class ChdMode(val labelRes: Int) {
     CONVERT(R.string.fchd_mode_convert),
     EXTRACT(R.string.fchd_mode_extract_cue),
@@ -60,12 +61,13 @@ fun ChdScreen() {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(stringResource(R.string.chd_engine), style = MaterialTheme.typography.titleMedium)
                 Text(stringResource(R.string.chd_engine_fastchd))
+                Text(stringResource(R.string.fchd_profile2_note), style = MaterialTheme.typography.bodySmall)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ChdMode.entries.forEach { m ->
                         FilterChip(selected = s.mode == m, onClick = { s.mode = m; s.report = null }, label = { Text(stringResource(m.labelRes)) })
                     }
                 }
-                Text("PS1/PS2 CD: selecione o .cue com os .bin ou use Gerar .cue para .bin solto.", style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.fchd_hint_ps1), style = MaterialTheme.typography.bodySmall)
             }
         }
         GlassSurface {
@@ -100,19 +102,89 @@ fun ChdScreen() {
         AlertDialog(onDismissRequest = { s.report = null }, confirmButton = { TextButton(onClick = { s.report = null }) { Text("OK") } }, title = { Text(stringResource(R.string.fchd_report)) }, text = { Text(report) })
     }
 }
+
 private fun startBatch(ctx: Context, scope: CoroutineScope, s: ChdState) {
     scope.launch {
-        s.running = true; s.progress = 0f; s.outputs.clear()
+        s.running = true; s.progress = 0f; s.outputs.clear(); s.report = null
         try {
-            val toProcess = if (s.mode == ChdMode.CONVERT && s.files.any { it.name.endsWith(".cue", true) }) {
-                s.files.filterNot { it.name.endsWith(".bin", true) }
-            } else s.files.toList()
-            toProcess.forEach { f -> runOne(ctx, s, f) }
+            val outDir = UriTools.ensureWorkDir(ctx, "fastchd/out")
+
+            // 1) Copy every picked file into the same work directory first, so a
+            //    .cue and its sibling .bin files keep the names the cue sheet
+            //    references, even for content:// (SAF) URIs.
+            val locals = LinkedHashMap<String, File>()
+            for (f in s.files) {
+                s.status = "Lendo ${f.name}…"
+                locals[f.name.lowercase()] = prepareLocal(ctx, f)
+            }
+
+            val hasCue = s.files.any { it.name.endsWith(".cue", true) }
+
+            // 2) Run the native job per file according to the selected mode.
+            for (f in s.files) {
+                val local = locals[f.name.lowercase()] ?: continue
+                val base = f.name.substringBeforeLast('.')
+                val ext = f.name.substringAfterLast('.', "").lowercase()
+
+                when (s.mode) {
+                    ChdMode.MAKE_CUE -> {
+                        if (ext != "bin") continue
+                        s.status = "Gerando .cue de ${f.name}…"
+                        if (callNative(s, local.absolutePath, local.absolutePath, null, FastchdNative.CMD_MAKE_CUE) == FastchdNative.OK) {
+                            val generated = File(local.parentFile, "$base.cue")
+                            if (generated.exists()) {
+                                val out = File(outDir, generated.name)
+                                generated.copyTo(out, overwrite = true)
+                                s.outputs.add(out)
+                            }
+                        }
+                    }
+                    ChdMode.EXTRACT -> {
+                        if (ext != "chd") continue
+                        s.status = "Extraindo ${f.name}…"
+                        val outCue = File(outDir, "$base.cue")
+                        if (callNative(s, local.absolutePath, outCue.absolutePath, null, FastchdNative.CMD_EXTRACT_CUE) == FastchdNative.OK) {
+                            if (outCue.exists()) s.outputs.add(outCue)
+                            File(outDir, "$base.bin").takeIf { it.exists() }?.let { s.outputs.add(it) }
+                        }
+                    }
+                    ChdMode.CONVERT -> {
+                        when {
+                            ext == "chd" -> {
+                                s.status = "Extraindo ${f.name}…"
+                                val outCue = File(outDir, "$base.cue")
+                                if (callNative(s, local.absolutePath, outCue.absolutePath, null, FastchdNative.CMD_EXTRACT_CUE) == FastchdNative.OK) {
+                                    if (outCue.exists()) s.outputs.add(outCue)
+                                    File(outDir, "$base.bin").takeIf { it.exists() }?.let { s.outputs.add(it) }
+                                }
+                            }
+                            ext == "bin" && hasCue -> {
+                                // Consumed by its sibling .cue; nothing to convert directly.
+                            }
+                            ext == "cue" || ext == "iso" || ext == "img" || ext == "bin" -> {
+                                s.status = "Compactando ${f.name}…"
+                                val outFile = File(outDir, "$base.chd")
+                                if (callNative(s, local.absolutePath, outFile.absolutePath, null, FastchdNative.CMD_CREATE_CHD) == FastchdNative.OK) {
+                                    if (outFile.exists()) s.outputs.add(outFile)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             s.status = ctx.getString(R.string.state_done)
         } catch (t: Throwable) {
             s.status = "${ctx.getString(R.string.state_failed)}: ${t.message}"; s.report = t.message
-        } finally { s.running = false }
+        } finally {
+            s.running = false
+        }
     }
+}
+
+private suspend fun prepareLocal(ctx: Context, f: PickedFile): File {
+    val direct = resolveRealFile(f.uri)
+    if (direct != null && direct.exists() && direct.canRead()) return direct
+    return UriTools.copyUriToFiles(ctx, f.uri, "fastchd/in", f.name)
 }
 
 private fun resolveRealFile(uri: Uri): File? {
@@ -126,40 +198,21 @@ private fun resolveRealFile(uri: Uri): File? {
     return if (c.exists()) c else null
 }
 
-private suspend fun runOne(ctx: Context, s: ChdState, f: PickedFile) {
-    val direct = resolveRealFile(f.uri)
-    val canDirect = direct != null && direct.exists() && direct.canRead() && (direct.parentFile?.canWrite() == true)
-    val local = if (canDirect) direct!! else UriTools.copyUriToFiles(ctx, f.uri, "fastchd/in", f.name)
-    val outDir = if (canDirect) local.parentFile!! else UriTools.ensureWorkDir(ctx, "fastchd/out")
-    val base = f.name.substringBeforeLast('.')
-    val ext = f.name.substringAfterLast('.', "").lowercase()
-    when (s.mode) {
-        ChdMode.MAKE_CUE -> if (callNative(s, local.absolutePath, local.absolutePath, null, FastchdNative.CMD_MAKE_CUE) == FastchdNative.OK) {
-            File(outDir, "$base.cue").takeIf { it.exists() }?.let { s.outputs.add(it) }
-        }
-        ChdMode.EXTRACT -> {
-            val outCue = File(outDir, "$base.cue")
-            if (callNative(s, local.absolutePath, outCue.absolutePath, null, FastchdNative.CMD_EXTRACT_CUE) == FastchdNative.OK) {
-                if (outCue.exists()) s.outputs.add(outCue)
-                File(outDir, "$base.bin").takeIf { it.exists() }?.let { s.outputs.add(it) }
-            }
-        }
-        ChdMode.CONVERT -> {
-            val isChd = ext == "chd"
-            val outFile = if (isChd) File(outDir, "$base.cue") else File(outDir, "$base.chd")
-            if (callNative(s, local.absolutePath, outFile.absolutePath, null, if (isChd) FastchdNative.CMD_EXTRACT_CUE else FastchdNative.CMD_CREATE_CHD) == FastchdNative.OK) {
-                if (outFile.exists()) s.outputs.add(outFile)
-                if (isChd) File(outDir, "$base.bin").takeIf { it.exists() && s.outputs.none { o -> o.absolutePath == it.absolutePath } }?.let { s.outputs.add(it) }
-            }
-        }
-    }
-}
-
 private suspend fun callNative(s: ChdState, inPath: String, outPath: String, aux: String?, cmd: Int): Int = withContext(Dispatchers.IO) {
     val msg = ByteArray(8192)
-    val job = launch(Dispatchers.IO) { while (isActive && s.running) { s.progress = FastchdNative.nativeGetProgress() / 1000f; delay(120) } }
-    val rc = FastchdNative.nativeRun(inPath, outPath, aux, IntArray(1), IntArray(1), cmd, FastchdNative.DVD_AUTO, 2, 0, 0L, 0, 0, FastchdNative.CODEC_LZMA, 3, 1, 1, 0, "", msg)
-    job.cancel()
+    val poller = launch(Dispatchers.IO) {
+        while (isActive && s.running) {
+            s.progress = FastchdNative.nativeGetProgress() / 1000f
+            delay(120)
+        }
+    }
+    // Perfil 2 (fast), all cores (threads=0), LZMA codec, gate/dedup on, no SHA-1.
+    val rc = FastchdNative.nativeRun(
+        inPath, outPath, aux, IntArray(1), IntArray(1),
+        cmd, FastchdNative.DVD_AUTO, 2, 0, 0L, 0, 0,
+        FastchdNative.CODEC_LZMA, 3, 1, 1, 0, "", msg
+    )
+    poller.cancel()
     s.progress = if (rc == FastchdNative.CANCELLED) 0f else 1f
     val text = String(msg, Charsets.UTF_8).trimEnd('\u0000')
     if (text.isNotBlank()) s.report = text
