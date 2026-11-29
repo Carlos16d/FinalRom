@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include "../include/fastchd.h"
@@ -30,6 +31,8 @@ std::string verify_chd_reader(int fd, uint64_t size, const Reader* orig, bool or
     const uint32_t hunkcount = f.hunkcount(), P = f.payload();
     if (orig_raw && !f.cd()) return "a raw CD frame comparison needs a CD-type CHD";
     int threads = static_cast<int>(std::thread::hardware_concurrency());
+    if (threads <= 0) threads = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
+    if (threads <= 0) threads = 2;
     threads = std::max(1, std::min(threads, 32));
     struct Item { std::vector<uint8_t> hunk, pay, iso; };
     std::vector<ChdFile::Scratch> scratch(static_cast<size_t>(threads));

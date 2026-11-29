@@ -146,6 +146,8 @@ std::string write_cso(const Reader& in, int out_fd, int threads, const ProgressF
     uint64_t pos = data_start;
     uint64_t done_bytes = 0;
     if (threads <= 0) threads = static_cast<int>(std::thread::hardware_concurrency());
+    if (threads <= 0) threads = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
+    if (threads <= 0) threads = 2;
     threads = std::max(1, std::min(threads, 32));
     struct Item { std::vector<uint8_t> raw, out; std::vector<uint32_t> len; std::vector<uint8_t> plain; };
     const uint32_t ngroups = static_cast<uint32_t>((nblocks + GROUP - 1) / GROUP);

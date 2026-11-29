@@ -18,11 +18,22 @@
     <string name="fchd_mode_verify">Verify</string>
     <string name="fchd_mode_unpack">Unpack to folder</string>
     <string name="fchd_mode_pack">Pack folder</string>
+    <string name="fchd_mode_chd">Convert → CHD</string>
+    <string name="fchd_mode_iso">Convert → ISO</string>
+    <string name="fchd_mode_cso">Convert → CSO</string>
     <string name="fchd_mode_extract_cue">Extract CHD → BIN/CUE</string>
     <string name="fchd_mode_make_cue">Make .cue from .bin</string>
+    <string name="fchd_pick_folder">Pick folder</string>
     <string name="fchd_profile2_note">Profile 2 Fast · all cores · fast LZMA with good compression</string>
+    <string name="fchd_hint_chd">ISO, CSO, BIN/CUE or lone .bin → CHD (Profile 2 Fast, all cores).</string>
+    <string name="fchd_hint_iso">CHD, CSO, BIN/CUE or ISO → .iso (2048-byte data track only).</string>
+    <string name="fchd_hint_cso">Any image → .cso (PSP/PPSSPP, deflate level 9).</string>
+    <string name="fchd_hint_cue">CD CHD (PS1) → .cue + .bin, all tracks included.</string>
+    <string name="fchd_hint_unpack">ISO, CSO or CHD → folder with the disc files (do not delete the .fastchd folder).</string>
+    <string name="fchd_hint_pack">Unpacked folder (with .fastchd/) → .chd; files may have been edited.</string>
+    <string name="fchd_hint_verify">Decodes every CHD hunk and checks CRC16, SHA-1 and the map.</string>
+    <string name="fchd_hint_make_cue">Writes the .cue sheet beside a lone PS1 .bin file.</string>
     <string name="fchd_hint_ps1">PS1: add the .cue and every .bin to the list before running.</string>
-    <string name="fchd_hint_make_cue">Pick a PS1 .bin file; the .cue sheet is generated beside it.</string>
     <string name="fchd_profile">Profile</string>
     <string name="fchd_threads">Threads (0 = all)</string>
     <string name="fchd_max_size">Max size (MiB, 0 = off)</string>

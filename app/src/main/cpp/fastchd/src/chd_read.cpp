@@ -280,6 +280,8 @@ std::string extract_chd(int chd_fd, uint64_t chd_size, int out_fd, int threads, 
     }
     const uint32_t N = static_cast<uint32_t>((total + P - 1) / P);
     if (threads <= 0) threads = static_cast<int>(std::thread::hardware_concurrency());
+    if (threads <= 0) threads = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
+    if (threads <= 0) threads = 2;
     threads = std::max(1, std::min(threads, 32));
     if (lseek(out_fd, 0, SEEK_SET) < 0) return "output is not seekable";
     if (ftruncate(out_fd, 0) != 0) { /* best effort */ }

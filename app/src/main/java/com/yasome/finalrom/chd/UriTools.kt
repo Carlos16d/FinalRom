@@ -92,4 +92,24 @@ object UriTools {
             addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
         })
     }
+
+    /** All regular files under [root], optionally skipping the hidden manifest dir. */
+    fun walkFiles(root: File, skipMetaDir: Boolean = true): List<File> {
+        val out = ArrayList<File>()
+        root.walkTopDown().filter { it.isFile }.forEach { f ->
+            if (skipMetaDir && f.parentFile?.name == ".fastchd") return@forEach
+            out.add(f)
+        }
+        return out.sortedBy { it.absolutePath }
+    }
+
+    /** Copies [src] into [dir] (keeping its name) and returns the new file. */
+    fun copyToDir(src: File, dir: File): File {
+        dir.mkdirs()
+        val dst = File(dir, src.name)
+        src.inputStream().use { input ->
+            dst.outputStream().use { output -> input.copyTo(output, 1 shl 16) }
+        }
+        return dst
+    }
 }

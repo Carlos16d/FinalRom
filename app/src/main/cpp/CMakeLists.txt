@@ -94,11 +94,13 @@ if(ANDROID)
   target_link_libraries(fastchd_jni PRIVATE log)
 endif()
 
-# -O3 + ThinLTO on every build: codec throughput matters more than debug speed.
+# -O3 + hidden visibility on every build: codec throughput matters more than debug speed.
+# ThinLTO was removed: it is not handled identically by every NDK/clang mix on CI runners,
+# while -O3 alone keeps the codec loops at full speed.
 if(NOT MSVC)
-  target_compile_options(fastchd_core PRIVATE -fvisibility=hidden -O3 -flto=thin)
-  target_compile_options(fastchd_jni PRIVATE -fvisibility=hidden -O3 -flto=thin)
-  target_link_options(fastchd_jni PRIVATE -flto=thin "-Wl,--exclude-libs,ALL")
+  target_compile_options(fastchd_core PRIVATE -fvisibility=hidden -O3)
+  target_compile_options(fastchd_jni PRIVATE -fvisibility=hidden -O3)
+  target_link_options(fastchd_jni PRIVATE "-Wl,--exclude-libs,ALL")
 endif()
 
 if(ANDROID)

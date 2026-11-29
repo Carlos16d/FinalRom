@@ -188,6 +188,8 @@ std::string create_once(const Reader& in, int out_fd, bool discard, const Create
     }
 
     int threads = opt.threads > 0 ? opt.threads : static_cast<int>(std::thread::hardware_concurrency());
+    if (threads <= 0) threads = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));  // Android libc++ fallback
+    if (threads <= 0) threads = 2;
     threads = std::max(1, std::min(threads, 32));
 
     // ---- metadata & header
