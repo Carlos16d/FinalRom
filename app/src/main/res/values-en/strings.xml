@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Final ROM</string>
+    <string name="tab_chd">CHD</string>
+    <string name="tab_hasher">Hasher</string>
+    <string name="tab_patcher">Patcher</string>
+    <string name="tab_switch">Switch</string>
+    <string name="tab_3ds">3DS</string>
+    <string name="tab_xbox">Xbox</string>
+    <string name="action_settings">Settings</string>
+    <string name="btn_browse">Add files</string>
+    <string name="btn_clear">Clear list</string>
+    <string name="btn_run">Run</string>
+    <string name="btn_cancel">Cancel</string>
+    <string name="chd_engine">CHD engine</string>
+    <string name="chd_engine_fastchd">fastchd (fast)</string>
+    <string name="fchd_mode_convert">Convert</string>
+    <string name="fchd_mode_verify">Verify</string>
+    <string name="fchd_mode_unpack">Unpack to folder</string>
+    <string name="fchd_mode_pack">Pack folder</string>
+    <string name="fchd_profile">Profile</string>
+    <string name="fchd_threads">Threads (0 = all)</string>
+    <string name="fchd_max_size">Max size (MiB, 0 = off)</string>
+    <string name="fchd_ensure">Retry stronger profile if over size</string>
+    <string name="fchd_hunk">Hunk bytes (0 = auto)</string>
+    <string name="fchd_platform">Platform</string>
+    <string name="fchd_platform_auto">Auto</string>
+    <string name="fchd_platform_psp">PSP</string>
+    <string name="fchd_platform_ps2">PS2</string>
+    <string name="fchd_gate">Entropy gate</string>
+    <string name="fchd_dedup">Deduplicate hunks</string>
+    <string name="fchd_sha1">Write SHA-1 in header</string>
+    <string name="fchd_output_dir">Output folder</string>
+    <string name="fchd_source_folder">Source folder</string>
+    <string name="fchd_original">Original image (optional)</string>
+    <string name="fchd_report">fastchd report</string>
+    <string name="fchd_no_folder">Pick a folder first.</string>
+    <string name="state_running">Processing…</string>
+    <string name="state_done">Done</string>
+    <string name="state_failed">Failed</string>
+    <string name="placeholder_soon">Coming soon in this native build.</string>
+</resources>

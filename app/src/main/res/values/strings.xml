@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Final ROM</string>
+    <string name="tab_chd">CHD</string>
+    <string name="tab_hasher">Hash</string>
+    <string name="tab_patcher">Patches</string>
+    <string name="tab_switch">Switch</string>
+    <string name="tab_3ds">3DS</string>
+    <string name="tab_xbox">Xbox</string>
+    <string name="action_settings">Configurações</string>
+    <string name="btn_browse">Adicionar arquivos</string>
+    <string name="btn_clear">Limpar lista</string>
+    <string name="btn_run">Processar</string>
+    <string name="btn_cancel">Cancelar</string>
+    <string name="chd_engine">Motor de CHD</string>
+    <string name="chd_engine_fastchd">fastchd (rápido)</string>
+    <string name="fchd_mode_convert">Converter</string>
+    <string name="fchd_mode_verify">Verificar</string>
+    <string name="fchd_mode_unpack">Extrair pasta</string>
+    <string name="fchd_mode_pack">Empacotar pasta</string>
+    <string name="fchd_profile">Perfil</string>
+    <string name="fchd_threads">Threads (0 = todos)</string>
+    <string name="fchd_max_size">Tamanho máximo (MiB, 0 = off)</string>
+    <string name="fchd_ensure">Tentar perfil mais forte se estourar</string>
+    <string name="fchd_hunk">Hunk bytes (0 = automático)</string>
+    <string name="fchd_platform">Plataforma</string>
+    <string name="fchd_platform_auto">Auto</string>
+    <string name="fchd_platform_psp">PSP</string>
+    <string name="fchd_platform_ps2">PS2</string>
+    <string name="fchd_gate">Filtro de entropia</string>
+    <string name="fchd_dedup">Dedup de hunks</string>
+    <string name="fchd_sha1">Gravar SHA-1 no cabeçalho</string>
+    <string name="fchd_output_dir">Pasta de saída</string>
+    <string name="fchd_source_folder">Pasta de origem</string>
+    <string name="fchd_original">Imagem original (opcional)</string>
+    <string name="fchd_report">Relatório fastchd</string>
+    <string name="fchd_no_folder">Escolha uma pasta primeiro.</string>
+    <string name="state_running">Processando…</string>
+    <string name="state_done">Concluído</string>
+    <string name="state_failed">Falha</string>
+    <string name="placeholder_soon">Em breve nesta versão nativa.</string>
+</resources>
