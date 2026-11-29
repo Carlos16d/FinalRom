@@ -65,7 +65,7 @@ fun ChdScreen() {
                         FilterChip(selected = s.mode == m, onClick = { s.mode = m; s.report = null }, label = { Text(stringResource(m.labelRes)) })
                     }
                 }
-                Text(stringResource(R.string.fchd_ps1_hint), style = MaterialTheme.typography.bodySmall)
+                Text("PS1/PS2 CD: selecione o .cue com os .bin ou use Gerar .cue para .bin solto.", style = MaterialTheme.typography.bodySmall)
             }
         }
         GlassSurface {

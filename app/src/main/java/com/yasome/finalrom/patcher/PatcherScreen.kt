@@ -3,7 +3,6 @@ package com.yasome.finalrom.patcher
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -25,7 +24,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-
 @Composable
 fun PatcherScreen() {
     val ctx = LocalContext.current
@@ -36,7 +34,6 @@ fun PatcherScreen() {
     var patchBytes by remember { mutableStateOf<ByteArray?>(null) }
     var result by remember { mutableStateOf<File?>(null) }
     var message by remember { mutableStateOf("") }
-
     val pickRom = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         scope.launch {
@@ -49,17 +46,9 @@ fun PatcherScreen() {
         }
     }
     val pickPatch = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
-        scope.launch {
-            val f = withContext(Dispatchers.IO) {
                 UriTools.copyUriToFiles(ctx, uri, "patch/ips", uri.lastPathSegment ?: "patch.ips")
-            }
             patchBytes = f.readBytes()
             patchName = f.name
-            result = null
-        }
-    }
-
     GlassSurface(Modifier.fillMaxSize().padding(12.dp)) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Button(onClick = { pickRom.launch(arrayOf("*/*")) }) { Text("ROM base") }
@@ -85,9 +74,6 @@ fun PatcherScreen() {
             ) { Text("Aplicar IPS") }
             result?.let { f ->
                 TextButton(onClick = { UriTools.shareFile(ctx, f) }) { Text("Compartilhar ${f.name}") }
-            }
             if (message.isNotBlank()) Text(message)
             Text("UPS, BPS, APS, PPF, EBP, DPS e xdelta: aguardam codec nativo nesta versão.")
-        }
-    }
 }
