@@ -1,5 +1,5 @@
 # Keep JNI entry points and the native bridge classes.
--keepclasseswithmembernames, classmembers class * {
+-keepclasseswithmembernames class * {
     native <methods>;
 }
 
