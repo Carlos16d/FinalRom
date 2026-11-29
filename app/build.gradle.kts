@@ -22,8 +22,20 @@ android {
 
         externalNativeBuild {
             cmake {
-                arguments += listOf("-DANDROID_STL=c++_shared")
-                cppFlags += listOf("-std=c++17", "-O2", "-fvisibility=hidden")
+                // Always optimize the codec loops (this app exists to compress fast;
+                // debug builds with -O0 were ~5-10x slower than the Termux build).
+                arguments += listOf(
+                    "-DANDROID_STL=c++_shared",
+                    "-DCMAKE_C_FLAGS=-O3 -DNDEBUG",
+                    "-DCMAKE_CXX_FLAGS=-O3 -DNDEBUG"
+                )
+                cppFlags += listOf(
+                    "-std=c++17",
+                    "-O3",
+                    "-fvisibility=hidden",
+                    "-ffunction-sections",
+                    "-fdata-sections"
+                )
             }
         }
     }

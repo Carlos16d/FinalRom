@@ -12,10 +12,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-# Release-grade codec loops even in debug builds (asserts make them ~10x slower).
+# Release-grade codec loops in every build: asserts and -O0 make the encoder
+# ~5-10x slower; this app's whole purpose is fast compression.
 if(NOT MSVC)
   foreach(_flag CMAKE_C_FLAGS_DEBUG CMAKE_CXX_FLAGS_DEBUG)
-    set(${_flag} "${${_flag}} -O2 -DNDEBUG")
+    set(${_flag} "${${_flag}} -O3 -DNDEBUG")
   endforeach()
 endif()
 
@@ -93,16 +94,11 @@ if(ANDROID)
   target_link_libraries(fastchd_jni PRIVATE log)
 endif()
 
+# -O3 + ThinLTO on every build: codec throughput matters more than debug speed.
 if(NOT MSVC)
-  target_compile_options(fastchd_core PRIVATE -fvisibility=hidden)
-  target_compile_options(fastchd_jni PRIVATE -fvisibility=hidden)
-  target_link_options(fastchd_jni PRIVATE "-Wl,--exclude-libs,ALL")
-endif()
-
-# Thin LTO on non-Debug builds: smaller .so, no correctness effect.
-if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT MSVC)
-  target_compile_options(fastchd_jni PRIVATE -flto)
-  target_link_options(fastchd_jni PRIVATE -flto)
+  target_compile_options(fastchd_core PRIVATE -fvisibility=hidden -O3 -flto=thin)
+  target_compile_options(fastchd_jni PRIVATE -fvisibility=hidden -O3 -flto=thin)
+  target_link_options(fastchd_jni PRIVATE -flto=thin "-Wl,--exclude-libs,ALL")
 endif()
 
 if(ANDROID)

@@ -13,6 +13,12 @@ object FastchdNative {
 
     external fun nativeAvailable(): Boolean
 
+    /** Live progress 0..1000, polled while nativeRun executes on a worker thread. */
+    external fun nativeGetProgress(): Int
+
+    /** Ask the running job to stop (encoder checks the flag between hunks). */
+    external fun nativeRequestCancel()
+
     /**
      * @return 0 OK, 1 error, 2 cancelled. Report text (or error) lands in [msg].
      */
@@ -48,6 +54,7 @@ object FastchdNative {
     const val CMD_UNPACK = 4
     const val CMD_PACK = 5
     const val CMD_VERIFY = 6
+    const val CMD_MAKE_CUE = 7
 
     const val CODEC_LZMA = 0
     const val CODEC_ZSTD = 1

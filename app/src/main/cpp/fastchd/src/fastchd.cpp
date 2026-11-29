@@ -48,7 +48,9 @@ struct Profile {
 };
 const Profile kProfiles[] = {
     {1, "turbo",    16, 32768,  {1, 6, 32},    3},
-    {2, "fast",     32, 65536,  {1, 24, 48},   8},
+    // P2 "fast": LZMA match depth 20 / nice 64 keeps near-P1 throughput while
+    // retaining most of the P3 ratio; DVD zstd level 6 (fast, still dense).
+    {2, "fast",     32, 65536,  {1, 20, 64},   6},
     {3, "balanced", 64, 131072, {2, 32, 64},   12},
     {4, "max",      64, 262144, {2, 128, 160}, 18},
 };

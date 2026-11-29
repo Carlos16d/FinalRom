@@ -105,9 +105,6 @@ fun ChdScreen() {
             if (s.files.none { it.uri == uri }) s.files.add(PickedFile(uri, name, size))
         }
     }
-    val pickFolder = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { uri -> if (uri != null) s.folderUri = uri }
 
     Column(
         modifier = Modifier
@@ -209,15 +206,15 @@ fun ChdScreen() {
                 }
                 if (s.running) {
                     LinearProgressIndicator(progress = { s.progress }, modifier = Modifier.fillMaxWidth())
-                    Text(s.status)
-                    OutlinedButton(onClick = { s.cancelFlag[0] = 1 }) {
+                    Text(s.status.ifEmpty { stringResource(R.string.state_running) })
+                    OutlinedButton(onClick = { FastchdNative.nativeRequestCancel() }) {
                         Text(stringResource(R.string.btn_cancel))
                     }
                 } else {
                     Button(
                         onClick = { runJobs(ctx, s, scope) },
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = s.files.isNotEmpty() || s.folderUri != null
+                        enabled = s.files.isNotEmpty()
                     ) { Text(stringResource(R.string.btn_run)) }
                 }
                 s.outputs.forEach { out ->
@@ -239,50 +236,13 @@ fun ChdScreen() {
     }
 }
 
-@Composable
-private fun PlatformSelector(s: ChdState) {
-    var expanded by remember { mutableStateOf(false) }
-    val options = listOf("" to stringResource(R.string.fchd_platform_auto),
-        "psp" to stringResource(R.string.fchd_platform_psp),
-        "ps2" to stringResource(R.string.fchd_platform_ps2))
-    Box {
-        OutlinedButton(onClick = { expanded = true }) {
-            Text(options.firstOrNull { it.first == s.platform }?.second ?: "Auto")
-        }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            options.forEach { (value, label) ->
-                DropdownMenuItem(text = { Text(label) }, onClick = { s.platform = value; expanded = false })
-            }
-        }
-    }
-}
-
-@Composable
-private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Checkbox(checked = checked, onCheckedChange = onChange)
-        Text(label)
-    }
-}
-
 private fun runJobs(ctx: Context, s: ChdState, scope: CoroutineScope) {
     scope.launch {
         s.running = true
         s.progress = 0f
         s.outputs.clear()
-        s.cancelFlag = IntArray(1)
-        s.progressCell = IntArray(1)
         try {
-            when (s.mode) {
-                ChdMode.PACK -> runPack(ctx, s)
-                ChdMode.VERIFY -> s.files.forEach { runOne(ctx, s, it, FastchdNative.CMD_VERIFY) }
-                ChdMode.UNPACK -> s.files.forEach { runOne(ctx, s, it, FastchdNative.CMD_UNPACK) }
-                ChdMode.CONVERT -> s.files.forEach { f ->
-                    val cmd = if (f.name.endsWith(".chd", true)) FastchdNative.CMD_EXTRACT_CUE
-                    else FastchdNative.CMD_CREATE_CHD
-                    runOne(ctx, s, f, cmd)
-                }
-            }
+            s.files.forEach { f -> runOne(ctx, s, f) }
             s.status = ctx.getString(R.string.state_done)
         } catch (t: Throwable) {
             s.status = "${ctx.getString(R.string.state_failed)}: ${t.message}"

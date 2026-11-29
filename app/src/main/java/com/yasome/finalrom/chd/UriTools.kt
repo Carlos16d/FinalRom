@@ -20,7 +20,9 @@ object UriTools {
         displayName: String
     ): File = withContext(Dispatchers.IO) {
         val dir = File(ctx.filesDir, subdir).apply { mkdirs() }
-        val safeName = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        // Keep spaces, accents and dots so a .cue and its .bin keep the exact
+        // FILE names the cue sheet references; only illegal filename chars are replaced.
+        val safeName = displayName.replace(Regex("""[/\\:*?"<>|\u0000-\u001F]"""), "_")
         val out = File(dir, safeName)
         ctx.contentResolver.openInputStream(uri)?.use { input ->
             out.outputStream().use { output -> input.copyTo(output, 1 shl 16) }

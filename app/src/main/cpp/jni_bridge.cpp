@@ -1,14 +1,12 @@
-// JNI bridge: Kotlin (FastchdNative) <-> tested C ABI (fchd_ffi_run).
-//
-// Kotlin runs calls on Dispatchers.IO; progress_permille/cancel_flag are
-// mutable IntArray cells that Kotlin reads/polls and writes for cancellation.
 #include <jni.h>
 #include <cstring>
 #include <string>
-
 #include "fastchd_ffi.h"
 
 namespace {
+
+static volatile int g_progress_cell = 0;
+static volatile int g_cancel_cell = 0;
 
 struct UtfChars {
     JNIEnv* env;
@@ -26,12 +24,22 @@ struct UtfChars {
 extern "C" {
 
 JNIEXPORT jboolean JNICALL
-Java_com_yasome_finalrom_FastchdNative_nativeAvailable(JNIEnv*, jclass) {
+Java_com_yasome_finalrom_chd_FastchdNative_nativeAvailable(JNIEnv*, jclass) {
     return fchd_ffi_available() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jint JNICALL
-Java_com_yasome_finalrom_FastchdNative_nativeRun(
+Java_com_yasome_finalrom_chd_FastchdNative_nativeGetProgress(JNIEnv*, jclass) {
+    return g_progress_cell;
+}
+
+JNIEXPORT void JNICALL
+Java_com_yasome_finalrom_chd_FastchdNative_nativeRequestCancel(JNIEnv*, jclass) {
+    g_cancel_cell = 1;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_yasome_finalrom_chd_FastchdNative_nativeRun(
         JNIEnv* env, jclass,
         jstring jIn, jstring jOut, jstring jAux,
         jintArray jProgress, jintArray jCancel,
@@ -39,6 +47,9 @@ Java_com_yasome_finalrom_FastchdNative_nativeRun(
         jint ensure, jint hunk, jint codec, jint zstdLevel,
         jint gate, jint dedup, jint sha1, jstring jPlatform,
         jbyteArray jMsg) {
+
+    (void)jProgress;
+    (void)jCancel;
 
     if (!jIn || !jOut || !jMsg) return FCHD_FFI_ERR;
 
@@ -65,18 +76,15 @@ Java_com_yasome_finalrom_FastchdNative_nativeRun(
         opt.platform[sizeof(opt.platform) - 1] = '\0';
     }
 
-    jint* progress = jProgress ? env->GetIntArrayElements(jProgress, nullptr) : nullptr;
-    jint* cancel = jCancel ? env->GetIntArrayElements(jCancel, nullptr) : nullptr;
-    if (progress) progress[0] = 0;
-    if (cancel) cancel[0] = 0;
+    g_progress_cell = 0;
+    g_cancel_cell = 0;
 
     char msg[8192];
     memset(msg, 0, sizeof(msg));
     const int rc = fchd_ffi_run(&opt, in.p, out.p, aux.p,
-                                progress, cancel, msg, sizeof(msg) - 1);
-
-    if (progress) env->ReleaseIntArrayElements(jProgress, progress, JNI_COMMIT);
-    if (cancel) env->ReleaseIntArrayElements(jCancel, cancel, JNI_COMMIT);
+                                reinterpret_cast<int*>(&g_progress_cell),
+                                reinterpret_cast<int*>(&g_cancel_cell),
+                                msg, sizeof(msg) - 1);
 
     if (jMsg) {
         const jint cap = env->GetArrayLength(jMsg);

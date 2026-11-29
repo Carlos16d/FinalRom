@@ -18,6 +18,11 @@
     <string name="fchd_mode_verify">Verificar</string>
     <string name="fchd_mode_unpack">Extrair pasta</string>
     <string name="fchd_mode_pack">Empacotar pasta</string>
+    <string name="fchd_mode_extract_cue">Extrair CHD → BIN/CUE</string>
+    <string name="fchd_mode_make_cue">Gerar .cue de .bin</string>
+    <string name="fchd_profile2_note">Perfil 2 Fast · todos os núcleos · LZMA rápido com boa compactação</string>
+    <string name="fchd_hint_ps1">PS1: adicione o .cue e todos os .bin juntos na lista antes de processar.</string>
+    <string name="fchd_hint_make_cue">Selecione um .bin de PS1; o .cue será gerado ao lado do arquivo.</string>
     <string name="fchd_profile">Perfil</string>
     <string name="fchd_threads">Threads (0 = todos)</string>
     <string name="fchd_max_size">Tamanho máximo (MiB, 0 = off)</string>

@@ -33,6 +33,7 @@ extern "C" {
 #define FCHD_CMD_UNPACK 4         // image -> folder with the disc files (aux unused)
 #define FCHD_CMD_PACK 5           // folder (in_path) -> image (out_path)
 #define FCHD_CMD_VERIFY 6         // verify CHD; aux_path = optional original image
+#define FCHD_CMD_MAKE_CUE 7       // lone .bin -> write a .cue sheet next to it (PS1)
 
 // Codecs (FchdFfiOptions.codec).
 #define FCHD_CODEC_LZMA 0

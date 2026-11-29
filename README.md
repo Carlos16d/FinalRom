@@ -58,21 +58,25 @@ app/src/main/
    └─ settings/                    # SharedPreferences (tema/idioma/threads)
 ```
 
-### Aba CHD (motor fastchd)
+### Aba CHD (motor fastchd, focado em velocidade)
 
-- Converter imagem → `.chd`; extrair `.chd` → `.cue/.bin` (DVD → `.iso`)
-- Verificar `.chd` (relatório de erros/danos)
-- Unpack imagem → pasta; Pack pasta → `.chd`
-- Perfis 1 Turbo / 2 Fast / 3 Balanced / 4 Max
-- Codecs LZMA e Zstd (nível configurável), threads (0 = todos), tamanho
-  máximo com retry de perfil mais forte, hunk override, plataforma auto/PSP/PS2
-- Filtro de entropia (gate), dedup de hunks, SHA-1 no cabeçalho
-- Fila sequencial com progresso 0–1000 permille e cancelamento em tempo real
+- **Perfil 2 (Fast) fixo**, todos os núcleos, LZMA rápido com boa compactação;
+  build nativo `-O3` + ThinLTO em qualquer variável (Debug ou Release).
+- Converter `.cue`/`.bin`/`.img`/`.iso`/`.cso` → `.chd`; `.chd` CD → `.cue` + `.bin`
+- **PS1**: adicione o `.cue` e todos os `.bin` juntos na lista; o modo
+  "Gerar .cue de .bin" cria a cue sheet de um `.bin` solto (com detecção de
+  faixas de dados/áudio pelo motor)
+- Extração de `.chd` de CD já escreve o `.bin` ao lado do `.cue`
+- Filtro de entropia (gate) e dedup de hunks ligados; SHA-1 desligado na
+  conversão para ganhar velocidade (a verificação nativa continua disponível
+  na API C++)
+- Progresso em tempo real (0–1000 permille) lido por polling JNI e
+  cancelamento imediato, ambos sem travar a UI
 
-SAF (`content://`) é copiado para armazenamento privado do app antes da
-chamada nativa, porque o fastchd usa `fopen` com caminho absoluto. Os
-resultados ficam em `filesDir/fastchd/out/` e podem ser compartilhados pela
-folha de sistema (FileProvider) — não há permissões de storage legadas.
+SAF (`content://`) é copiado para `filesDir/fastchd/in/` antes da chamada
+nativa (o fastchd usa `fopen` com caminho absoluto); os resultados ficam em
+`filesDir/fastchd/out/` e são compartilhados pela folha de sistema
+(FileProvider). Arquivos já com caminho direto legível são usados na origem.
 
 ### Outras abas
 

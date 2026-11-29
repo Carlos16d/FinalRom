@@ -13,6 +13,7 @@
 #include <string>
 
 #include "fastchd.h"
+#include "input.h"
 
 namespace {
 
@@ -114,6 +115,14 @@ int fchd_ffi_run(const FchdFfiOptions* opt,
           return FCHD_FFI_ERR;
         }
         return FCHD_FFI_OK;
+      }
+      case FCHD_CMD_MAKE_CUE: {
+        // Lone PS1 .bin: describe its tracks and write a matching .cue beside it.
+        fchd::Input tin;
+        const std::string e = fchd::open_input(in_path, &tin, /*create_cue=*/true);
+        if (!e.empty()) { error = e; break; }
+        report = tin.note.empty() ? "cue sheet created next to the .bin file" : tin.note;
+        break;
       }
       default:
         error = "unknown fastchd command";
