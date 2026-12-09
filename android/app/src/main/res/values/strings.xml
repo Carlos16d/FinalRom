@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Final ROM</string>
+    <string name="title_activity_main">Final ROM</string>
+    <string name="package_name">com.yasome.final_rom</string>
+    <string name="custom_url_scheme">com.yasome.final_rom</string>
+</resources>
