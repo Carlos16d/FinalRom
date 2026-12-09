@@ -1,0 +1,5 @@
+{
+  "name": "Final ROM",
+  "description": "All-in-one offline browser utility for retro and console game ROMs: 3DS decryption/encryption, ROM patching (IPS/UPS/BPS/APS/PPF/EBP/DPS/xdelta), checksum hashing, Xbox XISO tools, Switch NSP merging, and CHD inspection.",
+  "requestFramePermissions": []
+}
