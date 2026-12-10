@@ -12788,6 +12788,11 @@ var EN = {
 	switchEmptyToFolder: "Add your Base .nsp/.xci and optionally an Update .nsp to extract ExeFS + RomFS folders with the update already applied.",
 	switchEmptyFromFolder: "Select or drop the folder containing ExeFS + RomFS (or NCAs) to convert back to .nsp.",
 	switchBtnToFolder: "Extract ExeFS + RomFS",
+	switchBtnToFolderExefs: "Extract ExeFS",
+	switchBtnToFolderRomfs: "Extract RomFS",
+	switchTargetBoth: "ExeFS + RomFS",
+	switchTargetExefs: "ExeFS Only",
+	switchTargetRomfs: "RomFS Only",
 	switchBtnFromFolder: "Pack back to .NSP",
 	switchStatusUnpacking: "Decrypting & extracting ExeFS + RomFS…",
 	switchStatusPacking: "Building NCA & packing back to .NSP…",
@@ -12983,6 +12988,11 @@ var MAPS = {
 		switchEmptyToFolder: "Adicione o .nsp/.xci base (e opcionalmente o Update .nsp junto) para gerar as pastas ExeFS e RomFS já atualizadas.",
 		switchEmptyFromFolder: "Selecione ou arraste a pasta com ExeFS e RomFS (ou NCAs) para voltar ao formato .nsp.",
 		switchBtnToFolder: "Gerar ExeFS + RomFS",
+		switchBtnToFolderExefs: "Gerar apenas ExeFS",
+		switchBtnToFolderRomfs: "Gerar apenas RomFS",
+		switchTargetBoth: "ExeFS + RomFS",
+		switchTargetExefs: "Apenas ExeFS",
+		switchTargetRomfs: "Apenas RomFS",
 		switchBtnFromFolder: "Voltar para .NSP",
 		switchStatusUnpacking: "Descriptografando e gerando ExeFS + RomFS…",
 		switchStatusPacking: "Empacotando de volta para .NSP…",
@@ -13440,7 +13450,7 @@ function runNativeXboxJob(params) {
 function runNativeSwitchJob(params) {
 	if (!isNativeAndroid() || !window.FinalRomAndroid?.startNativeSwitchJob) return Promise.reject(/* @__PURE__ */ new Error("Native Android Switch engine unavailable"));
 	return runNativeJob("switch", params.signal, params.onProgress, (jobId) => {
-		window.FinalRomAndroid.startNativeSwitchJob(jobId, params.action, JSON.stringify(params.uris), JSON.stringify(params.names), params.outputName, params.keysText || "");
+		window.FinalRomAndroid.startNativeSwitchJob(jobId, params.action, JSON.stringify(params.uris), JSON.stringify(params.names), params.outputName, params.keysText || "", params.extractTarget || "both");
 	}, (res) => ({
 		savedPath: res.savedPath,
 		outputName: res.outputName || params.outputName,
@@ -22104,9 +22114,11 @@ function resolveRomfsSegments(romfsOffset, length, baseNca, updateNca, indirectB
 * Extracts ExeFS (`exefs/...`) and RomFS (`romfs/...`) from a Base .nsp/.xci
 * (with optional Update .nsp BKTR patch applied!) into a fast STORE ZIP64 archive.
 */
-async function extractSwitchExeFsRomFsZip(files, prodKeysText, onProgress, signal) {
+async function extractSwitchExeFsRomFsZip(files, prodKeysText, onProgress, signal, extractTarget = "both") {
 	if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
 	if (files.length === 0) throw new Error("No Switch NSP/XCI files provided.");
+	const wantExefs = extractTarget !== "romfs";
+	const wantRomfs = extractTarget !== "exefs";
 	const prodKeys = parseProdKeysMap(prodKeysText);
 	const headerKey = prodKeys.get("header_key");
 	if (!headerKey || headerKey.length < 32) throw new Error("header_key missing or invalid in prod.keys.");
@@ -22145,7 +22157,7 @@ async function extractSwitchExeFsRomFsZip(files, prodKeysText, onProgress, signa
 	const dot = baseName.lastIndexOf(".");
 	const stem = dot === -1 ? baseName : baseName.slice(0, dot);
 	const plannedEntries = [];
-	if (activeExeFsNca?.exefsSection) {
+	if (wantExefs && activeExeFsNca?.exefsSection) {
 		const sec = activeExeFsNca.exefsSection;
 		onProgress?.("Reading ExeFS...", .08);
 		const pfsHdrPrefix = await readNcaSectionSlice(activeExeFsNca, sec, sec.pfs0Offset, 16);
@@ -22176,7 +22188,7 @@ async function extractSwitchExeFsRomFsZip(files, prodKeysText, onProgress, signa
 			}
 		}
 	}
-	if ((updateNca ?? baseNca).romfsSection) {
+	if (wantRomfs && (updateNca ?? baseNca).romfsSection) {
 		onProgress?.(updateNca ? "Applying Update BKTR & indexing RomFS..." : "Indexing RomFS...", .14);
 		let indirectBuckets = [];
 		let ctrExBuckets = [];
@@ -23043,6 +23055,7 @@ var SwitchTab = () => {
 	const { locale, t, showError, showInfo, showSaved } = useApp();
 	const [nativeAndroid] = (0, import_react.useState)(() => isNativeAndroid());
 	const [action, setAction] = (0, import_react.useState)("merge");
+	const [folderTarget, setFolderTarget] = (0, import_react.useState)("both");
 	const [mergeFiles, setMergeFiles] = (0, import_react.useState)([]);
 	const [toFolderFiles, setToFolderFiles] = (0, import_react.useState)([]);
 	const [fromFolderQueue, setFromFolderQueue] = (0, import_react.useState)([]);
@@ -23322,6 +23335,7 @@ var SwitchTab = () => {
 					names: toFolderFiles.map((q) => q.source.name),
 					outputName: `${getStem(first.name)}_folder`,
 					keysText,
+					extractTarget: folderTarget,
 					signal: ctrl.signal,
 					onProgress: (fraction, message) => setProgress({
 						message,
@@ -23334,7 +23348,7 @@ var SwitchTab = () => {
 				const res = await extractSwitchExeFsRomFsZip(toFolderFiles.map((q) => q.source.file), keysText, (msg, frac) => setProgress({
 					message: `${t("switchStatusUnpacking")} · ${msg}`,
 					fraction: frac
-				}), ctrl.signal);
+				}), ctrl.signal, folderTarget);
 				const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
 				const dur = ((performance.now() - start) / 1e3).toFixed(2);
 				showSaved(saved.savedPath || res.outputName, res.outputBlob, `${dur}s · ${res.entryCount} files${res.appliedUpdate ? " · Update applied" : ""}`);
@@ -23515,6 +23529,38 @@ var SwitchTab = () => {
 							className: "glass-segment-btn flex min-h-[38px] items-center justify-center gap-1.5 px-2 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 whitespace-nowrap",
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Icon, { className: "h-3.5 w-3.5 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: item.label })]
 						}, item.id);
+					})
+				}),
+				action === "toFolder" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					role: "radiogroup",
+					"aria-label": "ExeFS / RomFS",
+					className: "glass-segmented grid grid-cols-3 gap-1 p-1",
+					children: [
+						{
+							id: "both",
+							label: t("switchTargetBoth")
+						},
+						{
+							id: "exefs",
+							label: t("switchTargetExefs")
+						},
+						{
+							id: "romfs",
+							label: t("switchTargetRomfs")
+						}
+					].map((opt) => {
+						const active = folderTarget === opt.id;
+						return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							role: "radio",
+							"aria-checked": active,
+							disabled: running,
+							"data-active": active,
+							onClick: () => setFolderTarget(opt.id),
+							style: { color: active ? "var(--md-on-surface)" : "var(--md-on-surface-variant)" },
+							className: "glass-segment-btn min-h-[36px] px-2 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50",
+							children: opt.label
+						}, opt.id);
 					})
 				}),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -23757,7 +23803,7 @@ var SwitchTab = () => {
 						disabled: toFolderFiles.length === 0 || !keysValid,
 						onClick: () => void handleToFolder(),
 						className: "m3-filled-btn",
-						children: t("switchBtnToFolder")
+						children: folderTarget === "exefs" ? t("switchBtnToFolderExefs") : folderTarget === "romfs" ? t("switchBtnToFolderRomfs") : t("switchBtnToFolder")
 					}) : action === "fromFolder" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 						type: "button",
 						disabled: fromFolderQueue.length === 0,

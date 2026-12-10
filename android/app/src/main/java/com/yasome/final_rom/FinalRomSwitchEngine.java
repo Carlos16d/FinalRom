@@ -870,6 +870,21 @@ public final class FinalRomSwitchEngine {
         AtomicBoolean cancelled,
         ProgressCallback cb
     ) throws Exception {
+        return extractToFolder(ctx, uris, names, prodKeysText, folderStem, "both", cancelled, cb);
+    }
+
+    public static String extractToFolder(
+        Context ctx,
+        List<Uri> uris,
+        List<String> names,
+        String prodKeysText,
+        String folderStem,
+        String extractTarget,
+        AtomicBoolean cancelled,
+        ProgressCallback cb
+    ) throws Exception {
+        boolean wantExefs = !"romfs".equalsIgnoreCase(extractTarget);
+        boolean wantRomfs = !"exefs".equalsIgnoreCase(extractTarget);
         Map<String, byte[]> prodKeys = parseProdKeys(prodKeysText);
         byte[] headerKey = prodKeys.get("header_key");
         if (headerKey == null || headerKey.length < 32) {
@@ -968,7 +983,7 @@ public final class FinalRomSwitchEngine {
 
         // 1. ExeFS entries
         ProgramNca exeNca = (updateNca != null && updateNca.exefs != null) ? updateNca : baseNca;
-        if (exeNca != null && exeNca.exefs != null) {
+        if (wantExefs && exeNca != null && exeNca.exefs != null) {
             cb.onProgress(0.08, "Lendo ExeFS…");
             NcaSec sec = exeNca.exefs;
             byte[] pfsPrefix = readSecSlice(resolver, exeNca, sec, sec.pfs0Offset, 0x10, -1);
@@ -998,7 +1013,7 @@ public final class FinalRomSwitchEngine {
 
         // 2. RomFS entries (with BKTR update patch)
         ProgramNca romfsNca = updateNca != null ? updateNca : baseNca;
-        if (romfsNca != null && romfsNca.romfs != null) {
+        if (wantRomfs && romfsNca != null && romfsNca.romfs != null) {
             cb.onProgress(0.12, updateNca != null ? "Aplicando BKTR Update & indexando RomFS…" : "Indexando RomFS…");
             long[] indStarts = new long[0];
             List<List<IndirectEntry>> indBuckets = new ArrayList<>();
@@ -1080,6 +1095,16 @@ public final class FinalRomSwitchEngine {
             }
         }
 
+        if (planned.isEmpty()) {
+            throw new IllegalArgumentException(
+                !wantExefs
+                    ? "Nenhuma partição RomFS encontrada nos arquivos selecionados."
+                    : !wantRomfs
+                        ? "Nenhuma partição ExeFS encontrada nos arquivos selecionados."
+                        : "Nenhum arquivo ExeFS ou RomFS encontrado."
+            );
+        }
+
         long totalOutBytes = 0;
         for (PlannedFile pf : planned) totalOutBytes += pf.size;
         final long denom = Math.max(1L, totalOutBytes);
@@ -1087,6 +1112,13 @@ public final class FinalRomSwitchEngine {
         // 3. Extract directly into real source folder <sourceDir>/<folderStem>/ (multi-core parallel)
         File outDir = FinalRomNativeOutput.openWritableDirectory(ctx, uris.get(0), folderStem);
         if (outDir != null) {
+            // Pre-create all unique target files' parent folders sequentially before parallel I/O
+            List<File> resolvedOutFiles = new ArrayList<>(planned.size());
+            for (PlannedFile pf : planned) {
+                if (cancelled.get()) throw new RuntimeException("Cancelled");
+                resolvedOutFiles.add(FinalRomNativeOutput.createSafeChildFile(outDir, pf.relPath));
+            }
+
             int threads = Math.min(8, Math.max(2, Runtime.getRuntime().availableProcessors()));
             ExecutorService pool = Executors.newFixedThreadPool(threads);
             AtomicLong doneBytes = new AtomicLong(0);
@@ -1110,10 +1142,11 @@ public final class FinalRomSwitchEngine {
                 };
 
                 List<Future<Void>> futures = new ArrayList<>(totalFiles);
-                for (PlannedFile pf : planned) {
+                for (int i = 0; i < totalFiles; i++) {
+                    final PlannedFile pf = planned.get(i);
+                    final File outFile = resolvedOutFiles.get(i);
                     futures.add(pool.submit((Callable<Void>) () -> {
                         if (cancelled.get()) throw new RuntimeException("Cancelled");
-                        File outFile = FinalRomNativeOutput.createSafeChildFile(outDir, pf.relPath);
                         if (pf.size == 0) {
                             new FileOutputStream(outFile).close();
                         } else {
@@ -1280,7 +1313,7 @@ public final class FinalRomSwitchEngine {
             long firstFile = readU32LE(dirTable, cur + 0x0c);
             int nameSize = (int) readU32LE(dirTable, cur + 0x14);
             String dirName = nameSize > 0
-                ? new String(dirTable, cur + 0x18, nameSize, StandardCharsets.UTF_8)
+                ? new String(dirTable, cur + 0x18, nameSize, StandardCharsets.UTF_8).replace("\0", "")
                 : "";
             String dirPath = prefix.isEmpty() ? dirName : (dirName.isEmpty() ? prefix : prefix + "/" + dirName);
 
@@ -1291,7 +1324,7 @@ public final class FinalRomSwitchEngine {
                 long fOff = readU64LE(fileTable, fCur + 0x08);
                 long fSz = readU64LE(fileTable, fCur + 0x10);
                 int fNameSize = (int) readU32LE(fileTable, fCur + 0x1c);
-                String fName = new String(fileTable, fCur + 0x20, fNameSize, StandardCharsets.UTF_8);
+                String fName = new String(fileTable, fCur + 0x20, fNameSize, StandardCharsets.UTF_8).replace("\0", "");
                 outPaths.add(dirPath.isEmpty() ? fName : dirPath + "/" + fName);
                 outOffs.add(dataOffset + fOff);
                 outSizes.add(fSz);

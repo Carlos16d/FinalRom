@@ -120,6 +120,7 @@ export interface FinalRomAndroidInterface {
     namesJson: string,
     outputName: string,
     keysText: string,
+    extractTarget: string,
   ): void;
   cancelNativeJob?(jobId: string): void;
   beginDownload(filename: string, mimeType: string): string;
@@ -571,6 +572,7 @@ export function runNativeSwitchJob(params: {
   names: string[];
   outputName: string;
   keysText?: string | null;
+  extractTarget?: 'both' | 'exefs' | 'romfs';
   signal?: AbortSignal;
   onProgress?: (fraction: number, message: string) => void;
 }): Promise<{
@@ -595,6 +597,7 @@ export function runNativeSwitchJob(params: {
         JSON.stringify(params.names),
         params.outputName,
         params.keysText || '',
+        params.extractTarget || 'both',
       );
     },
     (res) => ({

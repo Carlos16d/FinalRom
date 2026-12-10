@@ -858,9 +858,12 @@ export async function extractSwitchExeFsRomFsZip(
   prodKeysText: string,
   onProgress?: (msg: string, fraction: number) => void,
   signal?: AbortSignal,
+  extractTarget: 'both' | 'exefs' | 'romfs' = 'both',
 ): Promise<SwitchFolderExportResult> {
   if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
   if (files.length === 0) throw new Error('No Switch NSP/XCI files provided.');
+  const wantExefs = extractTarget !== 'romfs';
+  const wantRomfs = extractTarget !== 'exefs';
 
   const prodKeys = parseProdKeysMap(prodKeysText);
   const headerKey = prodKeys.get('header_key');
@@ -930,7 +933,7 @@ export async function extractSwitchExeFsRomFsZip(
   const plannedEntries: PlannedZipEntry[] = [];
 
   // 1. Plan ExeFS (PFS0) entries
-  if (activeExeFsNca?.exefsSection) {
+  if (wantExefs && activeExeFsNca?.exefsSection) {
     const sec = activeExeFsNca.exefsSection;
     onProgress?.('Reading ExeFS...', 0.08);
     const pfsHdrPrefix = await readNcaSectionSlice(activeExeFsNca, sec, sec.pfs0Offset, 0x10);
@@ -970,7 +973,7 @@ export async function extractSwitchExeFsRomFsZip(
 
   // 2. Plan RomFS (sorted by physical/virtual offset for maximum sequential throughput)
   const targetRomfsNca = updateNca ?? baseNca!;
-  if (targetRomfsNca.romfsSection) {
+  if (wantRomfs && targetRomfsNca.romfsSection) {
     onProgress?.(updateNca ? 'Applying Update BKTR & indexing RomFS...' : 'Indexing RomFS...', 0.14);
     let indirectBuckets: BktrBucket<IndirectBucketEntry>[] = [];
     let ctrExBuckets: BktrBucket<AesCtrExBucketEntry>[] = [];

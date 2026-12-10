@@ -355,17 +355,32 @@ public final class FinalRomNativeOutput implements AutoCloseable {
     }
 
     public static File createSafeChildFile(File rootDir, String relativePath) throws IOException {
-        String clean = relativePath.replace('\\', '/');
-        while (clean.startsWith("/")) clean = clean.substring(1);
-        File outFile = new File(rootDir, clean);
+        String clean = (relativePath == null ? "" : relativePath).replace('\0', '_').replace('\\', '/');
+        String[] rawParts = clean.split("/");
+        StringBuilder relBuilder = new StringBuilder();
+        for (String part : rawParts) {
+            if (part == null || part.isEmpty() || ".".equals(part) || "..".equals(part)) continue;
+            String safePart = part.replaceAll("[\\\\:*?\"<>|\\x00-\\x1f]", "_").trim();
+            if (safePart.isEmpty() || ".".equals(safePart) || "..".equals(safePart)) continue;
+            if (relBuilder.length() > 0) relBuilder.append(File.separatorChar);
+            relBuilder.append(safePart);
+        }
+        if (relBuilder.length() == 0) {
+            throw new IOException("Empty target path: " + relativePath);
+        }
+        File outFile = new File(rootDir, relBuilder.toString());
         String rootCanon = rootDir.getCanonicalPath();
         String fileCanon = outFile.getCanonicalPath();
         if (!fileCanon.equals(rootCanon) && !fileCanon.startsWith(rootCanon + File.separator)) {
             throw new IOException("Unsafe path traversal: " + relativePath);
         }
         File parent = outFile.getParentFile();
-        if (parent != null && !parent.exists() && !parent.mkdirs()) {
-            throw new IOException("Failed to create folder: " + parent.getAbsolutePath());
+        if (parent != null && !parent.isDirectory()) {
+            synchronized (FinalRomNativeOutput.class) {
+                if (!parent.isDirectory() && !parent.mkdirs() && !parent.isDirectory()) {
+                    throw new IOException("Failed to create folder: " + parent.getAbsolutePath());
+                }
+            }
         }
         return outFile;
     }

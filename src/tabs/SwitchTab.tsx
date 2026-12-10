@@ -68,6 +68,7 @@ export const SwitchTab: React.FC = () => {
   const [nativeAndroid] = useState(() => isNativeAndroid());
 
   const [action, setAction] = useState<SwitchAction>('merge');
+  const [folderTarget, setFolderTarget] = useState<'both' | 'exefs' | 'romfs'>('both');
   const [mergeFiles, setMergeFiles] = useState<QueuedSwitchFile[]>([]);
   const [toFolderFiles, setToFolderFiles] = useState<QueuedSwitchFile[]>([]);
   const [fromFolderQueue, setFromFolderQueue] = useState<QueuedSwitchFolder[]>([]);
@@ -400,6 +401,7 @@ export const SwitchTab: React.FC = () => {
           names: toFolderFiles.map((q) => q.source.name),
           outputName: `${getStem(first.name)}_folder`,
           keysText,
+          extractTarget: folderTarget,
           signal: ctrl.signal,
           onProgress: (fraction, message) => setProgress({ message, fraction }),
         });
@@ -419,6 +421,7 @@ export const SwitchTab: React.FC = () => {
               fraction: frac,
             }),
           ctrl.signal,
+          folderTarget,
         );
         const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
         const dur = ((performance.now() - start) / 1000).toFixed(2);
@@ -625,6 +628,41 @@ export const SwitchTab: React.FC = () => {
             );
           })}
         </div>
+
+        {action === 'toFolder' && (
+          <div
+            role="radiogroup"
+            aria-label="ExeFS / RomFS"
+            className="glass-segmented grid grid-cols-3 gap-1 p-1"
+          >
+            {(
+              [
+                { id: 'both', label: t('switchTargetBoth') },
+                { id: 'exefs', label: t('switchTargetExefs') },
+                { id: 'romfs', label: t('switchTargetRomfs') },
+              ] as const
+            ).map((opt) => {
+              const active = folderTarget === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  disabled={running}
+                  data-active={active}
+                  onClick={() => setFolderTarget(opt.id)}
+                  style={{
+                    color: active ? 'var(--md-on-surface)' : 'var(--md-on-surface-variant)',
+                  }}
+                  className="glass-segment-btn min-h-[36px] px-2 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Queue controls */}
         <div className="flex justify-center gap-3">
@@ -926,7 +964,11 @@ export const SwitchTab: React.FC = () => {
               onClick={() => void handleToFolder()}
               className="m3-filled-btn"
             >
-              {t('switchBtnToFolder')}
+              {folderTarget === 'exefs'
+                ? t('switchBtnToFolderExefs')
+                : folderTarget === 'romfs'
+                  ? t('switchBtnToFolderRomfs')
+                  : t('switchBtnToFolder')}
             </button>
           ) : action === 'fromFolder' ? (
             <button

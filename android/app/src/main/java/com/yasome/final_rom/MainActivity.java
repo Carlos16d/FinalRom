@@ -799,7 +799,8 @@ public class MainActivity extends BridgeActivity {
             String urisJson,
             String namesJson,
             String outputName,
-            String keysText
+            String keysText,
+            String extractTarget
         ) {
             AtomicBoolean cancelled = new AtomicBoolean(false);
             activeJobs.put(jobId, cancelled);
@@ -822,8 +823,9 @@ public class MainActivity extends BridgeActivity {
                         );
                     } else if ("toFolder".equals(action)) {
                         String stem = stripExt(names.get(0), "switch-game") + "_folder";
+                        String target = (extractTarget != null && !extractTarget.isEmpty()) ? extractTarget : "both";
                         resJson = FinalRomSwitchEngine.extractToFolder(
-                            getApplicationContext(), uris, names, keysText, stem, cancelled, cb
+                            getApplicationContext(), uris, names, keysText, stem, target, cancelled, cb
                         );
                     } else if ("fromFolder".equals(action)) {
                         resJson = FinalRomSwitchEngine.packFolderToNsp(
