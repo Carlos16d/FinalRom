@@ -1,0 +1,12 @@
+gradle.beforeProject { project ->
+    def redirectMavenCentral = { repo ->
+        if (repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository) {
+            def u = repo.url != null ? repo.url.toString() : ""
+            if (u.contains("repo.maven.apache.org/maven2") || u.contains("repo1.maven.org/maven2")) {
+                repo.setUrl("https://maven-central.storage-download.googleapis.com/maven2")
+            }
+        }
+    }
+    project.buildscript.repositories.all(redirectMavenCentral)
+    project.repositories.all(redirectMavenCentral)
+}
