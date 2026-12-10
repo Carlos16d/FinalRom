@@ -258,7 +258,7 @@ export const ChdTab: React.FC = () => {
               );
             },
           });
-          savedPath = res.savedPath || `Downloads/FinalROM/${res.outputName || outName}`;
+          savedPath = res.savedPath || res.outputName || outName;
           resultName = res.outputName || outName;
         } else {
           const threads = effective.chdNumProcessors;

@@ -1,25 +1,31 @@
 package com.yasome.final_rom;
 
 import android.content.ContentResolver;
+import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Context;
+import android.database.Cursor;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
+import java.util.List;
 
 public final class FinalRomNativeOutput implements AutoCloseable {
     private final Context ctx;
     private final String filename;
+    private final String displayPath;
     private final Uri mediaUri;
-    private final File legacyFile;
+    private final File directFile;
     private final ParcelFileDescriptor pfd;
     private final RandomAccessFile raf;
     private final FileChannel channel;
@@ -28,33 +34,264 @@ public final class FinalRomNativeOutput implements AutoCloseable {
     private FinalRomNativeOutput(
         Context ctx,
         String filename,
+        String displayPath,
         Uri mediaUri,
-        File legacyFile,
+        File directFile,
         ParcelFileDescriptor pfd,
         RandomAccessFile raf,
         FileChannel channel
     ) {
         this.ctx = ctx;
         this.filename = filename;
+        this.displayPath = displayPath;
         this.mediaUri = mediaUri;
-        this.legacyFile = legacyFile;
+        this.directFile = directFile;
         this.pfd = pfd;
         this.raf = raf;
         this.channel = channel;
     }
 
-    public static FinalRomNativeOutput open(Context ctx, String rawFilename, String mimeType) throws IOException {
-        String safe = (rawFilename == null || rawFilename.trim().isEmpty())
-            ? "output.bin"
-            : rawFilename.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
-        String mime = (mimeType == null || mimeType.isEmpty()) ? "application/octet-stream" : mimeType;
+    public static String sanitizeFilename(String rawFilename) {
+        if (rawFilename == null || rawFilename.trim().isEmpty()) {
+            return "output.bin";
+        }
+        return rawFilename.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+    }
+
+    public static boolean isTreeUriCompat(Uri uri) {
+        if (uri == null) return false;
+        List<String> segs = uri.getPathSegments();
+        return segs != null && segs.size() >= 2 && "tree".equals(segs.get(0));
+    }
+
+    private static String extractDocIdCompat(Uri uri, boolean isTree) {
+        try {
+            if (isTree) {
+                return DocumentsContract.getTreeDocumentId(uri);
+            }
+            return DocumentsContract.getDocumentId(uri);
+        } catch (Exception e) {
+            List<String> segs = uri.getPathSegments();
+            if (segs != null && !segs.isEmpty()) {
+                return segs.get(segs.size() - 1);
+            }
+            return null;
+        }
+    }
+
+    public static File resolveSourceFileOrDir(Context ctx, Uri uri) {
+        if (uri == null) return null;
+        String scheme = uri.getScheme();
+        if ("file".equalsIgnoreCase(scheme)) {
+            String path = uri.getPath();
+            return path != null ? new File(path) : null;
+        }
+        if (!"content".equalsIgnoreCase(scheme)) return null;
+
+        boolean isTree = isTreeUriCompat(uri);
+        boolean isDoc = isTree || DocumentsContract.isDocumentUri(ctx, uri);
+        String authority = uri.getAuthority();
+
+        if (isDoc && authority != null) {
+            String docId = extractDocIdCompat(uri, isTree);
+            if (docId != null) {
+                if ("com.android.externalstorage.documents".equals(authority)) {
+                    int colon = docId.indexOf(':');
+                    String vol = colon == -1 ? docId : docId.substring(0, colon);
+                    String rel = colon == -1 ? "" : docId.substring(colon + 1);
+                    if ("primary".equalsIgnoreCase(vol)) {
+                        File extRoot = Environment.getExternalStorageDirectory();
+                        return rel.isEmpty() ? extRoot : new File(extRoot, rel);
+                    } else if (!vol.isEmpty()) {
+                        File storageVol = new File("/storage/" + vol);
+                        if (storageVol.exists()) {
+                            return rel.isEmpty() ? storageVol : new File(storageVol, rel);
+                        }
+                    }
+                } else if ("com.android.providers.downloads.documents".equals(authority)) {
+                    if (docId.startsWith("raw:")) {
+                        return new File(docId.substring(4));
+                    }
+                    String numStr = docId.startsWith("msf:") ? docId.substring(4) : docId;
+                    try {
+                        long id = Long.parseLong(numStr);
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            Uri dlUri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id);
+                            File fromStore = queryMediaStorePath(ctx, dlUri);
+                            if (fromStore != null) return fromStore;
+                        }
+                        File legacy = queryMediaStorePath(
+                            ctx,
+                            ContentUris.withAppendedId(Uri.parse("content://downloads/public_downloads"), id)
+                        );
+                        if (legacy != null) return legacy;
+                    } catch (NumberFormatException ignored) {
+                    }
+                } else if ("com.android.providers.media.documents".equals(authority)) {
+                    int colon = docId.indexOf(':');
+                    if (colon > 0) {
+                        String type = docId.substring(0, colon);
+                        String idStr = docId.substring(colon + 1);
+                        try {
+                            long id = Long.parseLong(idStr);
+                            Uri base = null;
+                            if ("image".equals(type)) base = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                            else if ("video".equals(type)) base = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+                            else if ("audio".equals(type)) base = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+                            else base = MediaStore.Files.getContentUri("external");
+                            if (base != null) {
+                                File f = queryMediaStorePath(ctx, ContentUris.withAppendedId(base, id));
+                                if (f != null) return f;
+                            }
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                }
+            }
+        }
+
+        return queryMediaStorePath(ctx, uri);
+    }
+
+    private static File queryMediaStorePath(Context ctx, Uri uri) {
+        if (uri == null) return null;
+        ContentResolver resolver = ctx.getContentResolver();
+        try (Cursor c = resolver.query(uri, new String[]{MediaStore.MediaColumns.DATA}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(MediaStore.MediaColumns.DATA);
+                if (idx >= 0) {
+                    String data = c.getString(idx);
+                    if (data != null && !data.isEmpty()) {
+                        return new File(data);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try (Cursor c = resolver.query(
+                uri,
+                new String[]{MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.DISPLAY_NAME},
+                null,
+                null,
+                null
+            )) {
+                if (c != null && c.moveToFirst()) {
+                    int relIdx = c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH);
+                    int nameIdx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME);
+                    String rel = relIdx >= 0 ? c.getString(relIdx) : null;
+                    String name = nameIdx >= 0 ? c.getString(nameIdx) : null;
+                    if (rel != null && !rel.isEmpty() && name != null && !name.isEmpty()) {
+                        File root = Environment.getExternalStorageDirectory();
+                        return new File(new File(root, rel), name);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    public static File resolveOutputDirectory(Context ctx, Uri sourceUri) {
+        if (sourceUri == null) return null;
+        File resolved = resolveSourceFileOrDir(ctx, sourceUri);
+        if (resolved == null) return null;
+
+        boolean isTree = isTreeUriCompat(sourceUri);
+        if (isTree || resolved.isDirectory()) {
+            // When packing a user-selected folder (e.g. /Games/Halo -> Halo.iso), write into its parent folder
+            File parent = resolved.getParentFile();
+            if (parent != null && parent.isDirectory() && parent.canWrite()) {
+                return parent;
+            }
+            if (resolved.isDirectory() && resolved.canWrite()) {
+                return resolved;
+            }
+            return null;
+        }
+        File parent = resolved.getParentFile();
+        if (parent != null && parent.isDirectory() && parent.canWrite()) {
+            return parent;
+        }
+        return null;
+    }
+
+    public static String formatReadablePath(File file) {
+        if (file == null) return "";
+        String abs = file.getAbsolutePath();
+        String extRoot = Environment.getExternalStorageDirectory().getAbsolutePath();
+        if (abs.startsWith(extRoot + "/")) {
+            return abs.substring(extRoot.length() + 1);
+        }
+        return abs;
+    }
+
+    private static String extractDownloadsSubdir(File dir) {
+        if (dir == null) return Environment.DIRECTORY_DOWNLOADS;
+        String rel = formatReadablePath(dir);
+        if (rel.equals(Environment.DIRECTORY_DOWNLOADS) || rel.startsWith(Environment.DIRECTORY_DOWNLOADS + "/")) {
+            return rel;
+        }
+        return Environment.DIRECTORY_DOWNLOADS;
+    }
+
+    public static FinalRomNativeOutput open(Context ctx, String rawFilename, String mimeType) throws IOException {
+        return open(ctx, rawFilename, mimeType, null);
+    }
+
+    public static FinalRomNativeOutput open(
+        Context ctx,
+        String rawFilename,
+        String mimeType,
+        Uri sourceUri
+    ) throws IOException {
+        String safe = sanitizeFilename(rawFilename);
+        String mime = (mimeType == null || mimeType.isEmpty()) ? "application/octet-stream" : mimeType;
+
+        File sourceFile = resolveSourceFileOrDir(ctx, sourceUri);
+        File sourceDir = resolveOutputDirectory(ctx, sourceUri);
+
+        if (sourceDir != null && sourceDir.isDirectory() && sourceDir.canWrite()) {
+            File target = new File(sourceDir, safe);
+            if (sourceFile != null && !sourceFile.isDirectory()) {
+                try {
+                    if (target.getCanonicalPath().equals(sourceFile.getCanonicalPath())) {
+                        int dot = safe.lastIndexOf('.');
+                        String renamed = dot > 0
+                            ? safe.substring(0, dot) + "_out" + safe.substring(dot)
+                            : safe + "_out";
+                        target = new File(sourceDir, renamed);
+                    }
+                } catch (IOException ignored) {
+                }
+            }
+            if (target.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                target.delete();
+            }
+            RandomAccessFile raf = new RandomAccessFile(target, "rw");
+            return new FinalRomNativeOutput(
+                ctx,
+                target.getName(),
+                formatReadablePath(target),
+                null,
+                target,
+                null,
+                raf,
+                raf.getChannel()
+            );
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            File fallbackFileDir = sourceFile != null ? sourceFile.getParentFile() : null;
+            String relDir = extractDownloadsSubdir(fallbackFileDir);
+
             ContentResolver resolver = ctx.getContentResolver();
             ContentValues values = new ContentValues();
             values.put(MediaStore.Downloads.DISPLAY_NAME, safe);
             values.put(MediaStore.Downloads.MIME_TYPE, mime);
-            values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FinalROM");
+            values.put(MediaStore.Downloads.RELATIVE_PATH, relDir);
             values.put(MediaStore.Downloads.IS_PENDING, 1);
 
             Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
@@ -64,23 +301,78 @@ public final class FinalRomNativeOutput implements AutoCloseable {
             try {
                 ParcelFileDescriptor pfd = resolver.openFileDescriptor(uri, "rw");
                 if (pfd == null) throw new IOException("Null ParcelFileDescriptor");
-                java.io.FileOutputStream fos = new java.io.FileOutputStream(pfd.getFileDescriptor());
-                return new FinalRomNativeOutput(ctx, safe, uri, null, pfd, null, fos.getChannel());
+                FileOutputStream fos = new FileOutputStream(pfd.getFileDescriptor());
+                String disp = relDir.endsWith("/") ? relDir + safe : relDir + "/" + safe;
+                return new FinalRomNativeOutput(ctx, safe, disp, uri, null, pfd, null, fos.getChannel());
             } catch (Exception e) {
                 resolver.delete(uri, null, null);
                 throw new IOException("Failed to open writable MediaStore descriptor: " + e.getMessage(), e);
             }
         } else {
-            File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "FinalROM");
+            File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
             if (!dir.exists() && !dir.mkdirs()) {
-                throw new IOException("Could not create Downloads/FinalROM directory");
+                throw new IOException("Could not create Downloads directory");
             }
             File target = new File(dir, safe);
-            if (target.exists()) //noinspection ResultOfMethodCallIgnored
+            if (target.exists()) {
+                //noinspection ResultOfMethodCallIgnored
                 target.delete();
+            }
             RandomAccessFile raf = new RandomAccessFile(target, "rw");
-            return new FinalRomNativeOutput(ctx, safe, null, target, null, raf, raf.getChannel());
+            return new FinalRomNativeOutput(
+                ctx,
+                target.getName(),
+                formatReadablePath(target),
+                null,
+                target,
+                null,
+                raf,
+                raf.getChannel()
+            );
         }
+    }
+
+    public static File openWritableDirectory(Context ctx, Uri sourceUri, String folderName) {
+        File parentDir = resolveOutputDirectory(ctx, sourceUri);
+        if (parentDir == null) {
+            File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (dl != null && dl.isDirectory() && dl.canWrite()) {
+                parentDir = dl;
+            }
+        }
+        if (parentDir == null || !parentDir.isDirectory() || !parentDir.canWrite()) {
+            return null;
+        }
+        String safeDir = sanitizeFilename(folderName);
+        File target = new File(parentDir, safeDir);
+        if (!target.exists() && !target.mkdirs()) {
+            return null;
+        }
+        if (!target.isDirectory() || !target.canWrite()) {
+            return null;
+        }
+        return target;
+    }
+
+    public static File createSafeChildFile(File rootDir, String relativePath) throws IOException {
+        String clean = relativePath.replace('\\', '/');
+        while (clean.startsWith("/")) clean = clean.substring(1);
+        File outFile = new File(rootDir, clean);
+        String rootCanon = rootDir.getCanonicalPath();
+        String fileCanon = outFile.getCanonicalPath();
+        if (!fileCanon.equals(rootCanon) && !fileCanon.startsWith(rootCanon + File.separator)) {
+            throw new IOException("Unsafe path traversal: " + relativePath);
+        }
+        File parent = outFile.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            throw new IOException("Failed to create folder: " + parent.getAbsolutePath());
+        }
+        return outFile;
+    }
+
+    public static void scanFileOrDirectory(Context ctx, File target) {
+        if (target == null) return;
+        MediaScannerConnection.scanFile(ctx, new String[]{target.getAbsolutePath()}, null, null);
     }
 
     public FileChannel getChannel() {
@@ -89,6 +381,10 @@ public final class FinalRomNativeOutput implements AutoCloseable {
 
     public String getFilename() {
         return filename;
+    }
+
+    public String getDisplayPath() {
+        return displayPath;
     }
 
     public String commit() throws IOException {
@@ -100,11 +396,11 @@ public final class FinalRomNativeOutput implements AutoCloseable {
             ContentValues done = new ContentValues();
             done.put(MediaStore.Downloads.IS_PENDING, 0);
             ctx.getContentResolver().update(mediaUri, done, null, null);
-        } else if (legacyFile != null) {
-            MediaScannerConnection.scanFile(ctx, new String[]{legacyFile.getAbsolutePath()}, null, null);
+        } else if (directFile != null) {
+            MediaScannerConnection.scanFile(ctx, new String[]{directFile.getAbsolutePath()}, null, null);
         }
         committed = true;
-        return "Downloads/FinalROM/" + filename;
+        return displayPath;
     }
 
     @Override
@@ -124,9 +420,9 @@ public final class FinalRomNativeOutput implements AutoCloseable {
             try {
                 ctx.getContentResolver().delete(mediaUri, null, null);
             } catch (Exception ignored) {}
-        } else if (legacyFile != null && legacyFile.exists()) {
+        } else if (directFile != null && directFile.exists()) {
             //noinspection ResultOfMethodCallIgnored
-            legacyFile.delete();
+            directFile.delete();
         }
     }
 }

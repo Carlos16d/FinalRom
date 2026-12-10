@@ -17,6 +17,13 @@ import {
   XdvdfsListing,
 } from '../engines/xdvdfs';
 import {
+  inspectNativeXbox,
+  isNativeAndroid,
+  pickNativeFiles,
+  pickNativeFolder,
+  runNativeXboxJob,
+} from '../utils/androidNative';
+import {
   downloadBlobAsync,
   formatBytes,
   formatDuration,
@@ -26,9 +33,13 @@ import {
 
 type XboxMode = 'unpack' | 'pack';
 
+type XboxImageSource =
+  | { kind: 'web'; name: string; size: number; file: File }
+  | { kind: 'native'; name: string; size: number; uri: string };
+
 interface QueuedXboxImage {
   id: string;
-  file: File;
+  source: XboxImageSource;
   listing?: XdvdfsListing;
   error?: string;
 }
@@ -36,12 +47,15 @@ interface QueuedXboxImage {
 interface QueuedXboxFolder {
   id: string;
   name: string;
-  files: File[];
   totalBytes: number;
+  fileCount: number;
+  files?: File[];
+  nativeUri?: string;
 }
 
 export const XboxTab: React.FC = () => {
   const { locale, t, showError, showInfo, showSaved } = useApp();
+  const [nativeAndroid] = useState(() => isNativeAndroid());
 
   const [mode, setMode] = useState<XboxMode>('unpack');
   const [images, setImages] = useState<QueuedXboxImage[]>([]);
@@ -51,6 +65,7 @@ export const XboxTab: React.FC = () => {
     index: number;
     total: number;
     fraction: number;
+    message?: string;
     eta: string | null;
   } | null>(null);
   const [contentsModal, setContentsModal] = useState<{
@@ -64,7 +79,7 @@ export const XboxTab: React.FC = () => {
 
   const isPack = mode === 'pack';
 
-  const addImages = (files: File[]) => {
+  const addWebImages = (files: File[]) => {
     const valid = files.filter((f) => {
       const ext = getExtension(f.name);
       return ext === 'iso' || ext === 'xiso';
@@ -74,17 +89,23 @@ export const XboxTab: React.FC = () => {
       return;
     }
 
-    const added: QueuedXboxImage[] = [];
+    const added: Array<{ id: string; file: File }> = [];
     setImages((prev) => {
-      const seen = new Set(prev.map((q) => `${q.file.name}:${q.file.size}`));
+      const seen = new Set(prev.map((q) => `${q.source.name}:${q.source.size}`));
+      const next: QueuedXboxImage[] = [...prev];
       for (const f of valid) {
         const key = `${f.name}:${f.size}`;
         if (!seen.has(key)) {
           seen.add(key);
-          added.push({ id: `${key}-${Math.random().toString(36).slice(2)}`, file: f });
+          const id = `${key}-${Math.random().toString(36).slice(2)}`;
+          added.push({ id, file: f });
+          next.push({
+            id,
+            source: { kind: 'web', name: f.name, size: f.size, file: f },
+          });
         }
       }
-      return [...prev, ...added];
+      return next;
     });
 
     for (const item of added) {
@@ -100,6 +121,45 @@ export const XboxTab: React.FC = () => {
     }
   };
 
+  const handleNativeBrowseImages = async () => {
+    const picked = await pickNativeFiles(true);
+    if (picked.length === 0) return;
+    const valid = picked.filter((f) => {
+      const ext = getExtension(f.name);
+      return ext === 'iso' || ext === 'xiso';
+    });
+    if (valid.length === 0) {
+      showError(t('errInvalidFileType'));
+      return;
+    }
+
+    const newItems: QueuedXboxImage[] = [];
+    setImages((prev) => {
+      const seen = new Set(prev.map((q) => `${q.source.name}:${q.source.size}`));
+      for (const f of valid) {
+        const key = `${f.name}:${f.size}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          const insp = inspectNativeXbox(f.uri);
+          const listing: XdvdfsListing | undefined =
+            insp.info && insp.entries
+              ? {
+                  info: insp.info,
+                  entries: insp.entries.map((e) => ({ ...e, dataOffset: 0 })),
+                }
+              : undefined;
+          newItems.push({
+            id: `${key}-${Math.random().toString(36).slice(2)}`,
+            source: { kind: 'native', name: f.name, size: f.size, uri: f.uri },
+            listing,
+            error: insp.error ? t('xboxNotXboxImage') : undefined,
+          });
+        }
+      }
+      return [...prev, ...newItems];
+    });
+  };
+
   const handleFolderDropped = (dropped: DroppedFolder) => {
     if (!dropped.name || dropped.files.length === 0) {
       showError(t('xboxNeedFolder'));
@@ -112,6 +172,7 @@ export const XboxTab: React.FC = () => {
         id: `${dropped.name}-${Math.random().toString(36).slice(2)}`,
         name: dropped.name,
         files: dropped.files,
+        fileCount: dropped.files.length,
         totalBytes,
       },
     ]);
@@ -129,7 +190,23 @@ export const XboxTab: React.FC = () => {
         id: `${folderName}-${Math.random().toString(36).slice(2)}`,
         name: folderName,
         files,
+        fileCount: files.length,
         totalBytes,
+      },
+    ]);
+  };
+
+  const handleNativeBrowseFolder = async () => {
+    const folder = await pickNativeFolder();
+    if (!folder) return;
+    setFolders((prev) => [
+      ...prev,
+      {
+        id: `${folder.uri}-${Date.now()}`,
+        name: folder.name,
+        fileCount: folder.fileCount,
+        totalBytes: folder.totalBytes,
+        nativeUri: folder.uri,
       },
     ]);
   };
@@ -141,7 +218,7 @@ export const XboxTab: React.FC = () => {
     if (!isPack) {
       const invalid = images.find((i) => !i.listing);
       if (invalid) {
-        showError(t('xboxInvalidSelection', { name: invalid.file.name }));
+        showError(t('xboxInvalidSelection', { name: invalid.source.name }));
         return;
       }
     }
@@ -159,7 +236,7 @@ export const XboxTab: React.FC = () => {
 
     for (let i = 0; i < total; i++) {
       if (ctrl.signal.aborted) break;
-      const updateEta = (fraction: number) => {
+      const updateEta = (fraction: number, message?: string) => {
         const overall = (i + fraction) / total;
         const elapsedMs = Date.now() - runStart;
         let eta: string | null = null;
@@ -167,27 +244,51 @@ export const XboxTab: React.FC = () => {
           const remMs = (elapsedMs * (1 - overall)) / overall;
           eta = t('etaRemaining', { time: formatDuration(remMs) });
         }
-        setProgress({ index: i + 1, total, fraction, eta });
+        setProgress({ index: i + 1, total, fraction, message, eta });
       };
       updateEta(0);
 
       try {
         if (mode === 'unpack') {
           const item = images[i];
-          const { zipBlob } = await extractXdvdfsToZip(item.file, updateEta, ctrl.signal);
-          const outName = `${getStem(item.file.name)}.zip`;
-          const saved = await downloadBlobAsync(zipBlob, outName);
-          lastBlob = zipBlob;
-          lastOutName = saved.savedPath || outName;
-          ok++;
+          if (item.source.kind === 'native') {
+            const res = await runNativeXboxJob({
+              action: 'unpack',
+              uri: item.source.uri,
+              name: item.source.name,
+              signal: ctrl.signal,
+              onProgress: (frac, msg) => updateEta(frac, msg),
+            });
+            lastOutName = res.savedPath || res.outputName;
+            ok++;
+          } else {
+            const { zipBlob } = await extractXdvdfsToZip(item.source.file, updateEta, ctrl.signal);
+            const outName = `${getStem(item.source.name)}.zip`;
+            const saved = await downloadBlobAsync(zipBlob, outName);
+            lastBlob = zipBlob;
+            lastOutName = saved.savedPath || outName;
+            ok++;
+          }
         } else {
           const folder = folders[i];
-          const blob = await packFolderToXiso(folder.files, updateEta, ctrl.signal);
-          const outName = `${folder.name}.iso`;
-          const saved = await downloadBlobAsync(blob, outName);
-          lastBlob = blob;
-          lastOutName = saved.savedPath || outName;
-          ok++;
+          if (folder.nativeUri) {
+            const res = await runNativeXboxJob({
+              action: 'pack',
+              uri: folder.nativeUri,
+              name: folder.name,
+              signal: ctrl.signal,
+              onProgress: (frac, msg) => updateEta(frac, msg),
+            });
+            lastOutName = res.savedPath || res.outputName;
+            ok++;
+          } else if (folder.files) {
+            const blob = await packFolderToXiso(folder.files, updateEta, ctrl.signal);
+            const outName = `${folder.name}.iso`;
+            const saved = await downloadBlobAsync(blob, outName);
+            lastBlob = blob;
+            lastOutName = saved.savedPath || outName;
+            ok++;
+          }
         }
       } catch (err) {
         if ((err as Error).name === 'AbortError') break;
@@ -210,7 +311,7 @@ export const XboxTab: React.FC = () => {
     }
     if (ok > 0) {
       const timeStr = formatDuration(totalMs);
-      if (total === 1 && lastBlob) {
+      if (total === 1 && lastOutName) {
         showSaved(lastOutName, lastBlob, timeStr);
       } else {
         showInfo(`${t('queueDoneSummary', { ok, total })} (${timeStr})`);
@@ -220,7 +321,7 @@ export const XboxTab: React.FC = () => {
 
   const subtitleForImage = (item: QueuedXboxImage) => {
     if (item.error) return item.error;
-    if (!item.listing) return formatBytes(item.file.size, locale);
+    if (!item.listing) return formatBytes(item.source.size, locale);
     const info = item.listing.info;
     return [
       info.hasVideoPartition ? t('xboxKindDump') : 'XISO',
@@ -235,7 +336,7 @@ export const XboxTab: React.FC = () => {
   return (
     <DragDropZone
       hintText={isPack ? t('xboxHintFolder') : t('xboxHintImages')}
-      onFilesDropped={isPack ? undefined : addImages}
+      onFilesDropped={isPack ? undefined : addWebImages}
       onFolderDropped={isPack ? handleFolderDropped : undefined}
       className="flex h-full flex-col"
     >
@@ -276,7 +377,7 @@ export const XboxTab: React.FC = () => {
             accept=".iso,.xiso"
             className="hidden"
             onChange={(e) => {
-              if (e.target.files) addImages(Array.from(e.target.files));
+              if (e.target.files) addWebImages(Array.from(e.target.files));
               e.target.value = '';
             }}
           />
@@ -294,9 +395,15 @@ export const XboxTab: React.FC = () => {
           <button
             type="button"
             disabled={running}
-            onClick={() =>
-              isPack ? folderInputRef.current?.click() : fileInputRef.current?.click()
-            }
+            onClick={() => {
+              if (isPack) {
+                if (nativeAndroid) void handleNativeBrowseFolder();
+                else folderInputRef.current?.click();
+              } else {
+                if (nativeAndroid) void handleNativeBrowseImages();
+                else fileInputRef.current?.click();
+              }
+            }}
             className="m3-filled-btn"
           >
             <Plus className="h-4 w-4" />
@@ -338,7 +445,7 @@ export const XboxTab: React.FC = () => {
                       <p className="truncate text-sm font-medium">{folder.name}</p>
                       <p className="text-xs tabular-nums" style={{ color: 'var(--md-on-surface-variant)' }}>
                         {t('xboxFilesSummary', {
-                          files: folder.files.length,
+                          files: folder.fileCount,
                           size: formatBytes(folder.totalBytes, locale),
                         })}
                       </p>
@@ -362,7 +469,7 @@ export const XboxTab: React.FC = () => {
                   <div className="flex min-w-0 items-center gap-3">
                     <Gamepad2 className="h-5 w-5 shrink-0 opacity-75" />
                     <div className="min-w-0">
-                      <p className="truncate text-sm font-medium">{item.file.name}</p>
+                      <p className="truncate text-sm font-medium">{item.source.name}</p>
                       <p
                         className="text-xs tabular-nums"
                         style={{
@@ -379,7 +486,7 @@ export const XboxTab: React.FC = () => {
                         type="button"
                         onClick={() =>
                           setContentsModal({
-                            filename: item.file.name,
+                            filename: item.source.name,
                             listing: item.listing!,
                           })
                         }
@@ -418,8 +525,8 @@ export const XboxTab: React.FC = () => {
               {progress.total > 1
                 ? `${t('queueFileProgress', { current: progress.index, total: progress.total })} · `
                 : ''}
-              {mode === 'unpack' ? t('xboxStatusUnpacking') : t('xboxStatusPacking')}{' '}
-              {Math.round(progress.fraction * 100)}%
+              {progress.message ||
+                `${mode === 'unpack' ? t('xboxStatusUnpacking') : t('xboxStatusPacking')} ${Math.round(progress.fraction * 100)}%`}
             </p>
             {progress.eta && (
               <p className="text-center text-xs tabular-nums" style={{ color: 'var(--md-on-surface-variant)' }}>
@@ -447,7 +554,7 @@ export const XboxTab: React.FC = () => {
             <button
               type="button"
               disabled={isPack ? folders.length === 0 : images.length === 0}
-              onClick={runAction}
+              onClick={() => void runAction()}
               className="m3-filled-btn"
             >
               {mode === 'unpack' ? t('xboxBtnUnpack') : t('xboxBtnPack')}

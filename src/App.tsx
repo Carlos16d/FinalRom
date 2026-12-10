@@ -19,6 +19,7 @@ import { XboxTab } from './tabs/XboxTab';
 import { SwitchTab } from './tabs/SwitchTab';
 import { SettingsView } from './tabs/SettingsView';
 import { ThemeFlavor } from './theme/theme';
+import { syncSafeAreaFromNative, syncSystemBarsTheme } from './utils/androidNative';
 
 type TabId = '3ds' | 'patcher' | 'chd' | 'xbox' | 'switch';
 
@@ -36,6 +37,14 @@ const FinalRomShell: React.FC = () => {
   const { settings, updateSettings, themeFlavor, t } = useApp();
   const [activeTab, setActiveTab] = useState<TabId>('3ds');
   const [showSettings, setShowSettings] = useState(false);
+
+  React.useEffect(() => {
+    syncSafeAreaFromNative();
+  }, []);
+
+  React.useEffect(() => {
+    syncSystemBarsTheme(themeFlavor === 'white');
+  }, [themeFlavor]);
 
   const navItems: Array<{
     id: TabId;
@@ -56,7 +65,7 @@ const FinalRomShell: React.FC = () => {
   ) : (
     <div className="relative z-10 flex h-full flex-col">
       {/* Floating Liquid Glass Header */}
-      <header className="glass-floating-dock mx-3 mt-3 flex h-14 shrink-0 items-center justify-between gap-2 rounded-full px-3.5 sm:px-5">
+      <header className="glass-floating-dock safe-top-header mx-3 flex h-14 shrink-0 items-center justify-between gap-2 rounded-full px-3.5 sm:px-5">
         <div className="flex min-w-0 items-center gap-2.5">
           <div
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/25 shadow-sm"
@@ -181,10 +190,10 @@ const FinalRomShell: React.FC = () => {
         </main>
       </div>
 
-      {/* Mobile Floating Pill Navigation Dock */}
+      {/* Mobile Floating Pill Navigation Dock (larger icons + text without increasing bar height) */}
       <nav
         aria-label="Mobile Navigation"
-        className="glass-floating-dock mx-3 mb-3 flex sm:hidden shrink-0 items-center justify-around gap-1 rounded-full px-2 py-1.5"
+        className="glass-floating-dock safe-bottom-dock mx-3 flex h-[58px] sm:hidden shrink-0 items-center justify-around gap-0.5 rounded-full px-1.5 py-1"
       >
         {navItems.map((item) => {
           const Icon = item.icon;
@@ -194,7 +203,7 @@ const FinalRomShell: React.FC = () => {
               key={item.id}
               type="button"
               onClick={() => setActiveTab(item.id)}
-              className="glass-press flex min-h-[46px] flex-1 flex-col items-center justify-center gap-0.5 rounded-full py-1 text-[10px] font-medium cursor-pointer whitespace-nowrap"
+              className="glass-press flex h-[48px] flex-1 flex-col items-center justify-center gap-0.5 rounded-full py-0.5 font-semibold cursor-pointer whitespace-nowrap"
               style={
                 selected
                   ? {
@@ -210,10 +219,12 @@ const FinalRomShell: React.FC = () => {
               }
             >
               <Icon
-                className="h-4 w-4"
+                className="h-[22px] w-[22px] shrink-0"
                 style={selected ? { color: 'var(--md-primary)' } : undefined}
               />
-              <span className="truncate max-w-full px-1">{item.label}</span>
+              <span className="truncate max-w-full px-0.5 text-[12px] font-semibold leading-none tracking-tight">
+                {item.label}
+              </span>
             </button>
           );
         })}

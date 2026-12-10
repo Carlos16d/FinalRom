@@ -136,7 +136,7 @@ const EN = {
   chdThreadsCount: '{count} thread(s)',
   xboxModeUnpack: 'XISO → Folder',
   xboxModePack: 'Folder → XISO',
-  xboxModeUnpackDesc: 'Extracts all game files (default.xbe, media…) from an XISO into folder format (.zip).',
+  xboxModeUnpackDesc: 'Extracts all game files (default.xbe, media…) from an XISO directly into folder format in the source directory.',
   xboxModePackDesc: 'Builds an XISO (.iso) directly from a game folder.',
   xboxAddFolder: 'Add folder',
   xboxEmptyImages: 'Drag an Xbox .iso / .xiso here, or tap "Browse".',
@@ -188,7 +188,7 @@ const EN = {
   creditB3ds: 'For the b3DSDecrypt/Encrypt scripts upon which the 3DS decryption and encryption logic is based.',
   creditXdvdfs: 'For the XDVDFS (Original Xbox disc image) format and packing conventions that the Xbox tab follows.',
   switchInspectTitle: 'Inspect container',
-  switchNativeRequired: 'NSZ/XCZ Zstandard recompression and single-NCA splitting require the native desktop or Android build. ExeFS+RomFS extraction (with update), Folder → NSP, Merging, and inspection run directly in your browser.',
+  switchNativeRequired: 'NSZ/XCZ Zstandard recompression requires Zstandard native bindings. Merging, Split, ExeFS+RomFS extraction (with update), Folder → NSP, and inspection run natively.',
   btnDownload: 'Download',
 };
 
@@ -333,7 +333,7 @@ const PT: TranslationMap = {
   chdThreadsCount: '{count} thread(s)',
   xboxModeUnpack: 'XISO → Pasta',
   xboxModePack: 'Pasta → XISO',
-  xboxModeUnpackDesc: 'Extrai todos os arquivos do jogo (default.xbe, mídia…) de uma XISO para formato de pasta (.zip).',
+  xboxModeUnpackDesc: 'Extrai todos os arquivos do jogo (default.xbe, mídia…) de uma XISO direto para pasta na mesma pasta do arquivo original.',
   xboxModePackDesc: 'Cria uma imagem XISO (.iso) diretamente a partir de uma pasta com os arquivos do jogo.',
   xboxAddFolder: 'Adicionar pasta',
   xboxEmptyImages: 'Arraste uma .iso / .xiso de Xbox até aqui ou toque em "Adicionar arquivos".',
@@ -385,7 +385,7 @@ const PT: TranslationMap = {
   creditB3ds: 'Pelos scripts b3DSDecrypt/Encrypt, nos quais se baseia a lógica de descriptografia e criptografia do 3DS.',
   creditXdvdfs: 'Pelo formato XDVDFS (imagens de disco do Xbox original) e pelas convenções de empacotamento que a aba Xbox segue.',
   switchInspectTitle: 'Inspecionar conteúdo',
-  switchNativeRequired: 'A recompressão NSZ/XCZ e a separação de NCAs exigem o app nativo (desktop ou Android). A extração ExeFS+RomFS (com atualização), Pasta → NSP, mesclagem e inspeção funcionam diretamente no navegador.',
+  switchNativeRequired: 'A recompressão NSZ/XCZ (Zstandard) ainda não está disponível neste modo. Mesclar, Separar, Para Pasta (ExeFS+RomFS com atualização) e Pasta → NSP funcionam diretamente aqui.',
   btnDownload: 'Baixar',
 };
 

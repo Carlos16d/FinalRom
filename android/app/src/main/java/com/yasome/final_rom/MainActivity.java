@@ -5,18 +5,29 @@ import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.Intent;
 import android.database.Cursor;
+import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.util.Base64;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.widget.Toast;
+
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.getcapacitor.BridgeActivity;
 
@@ -24,6 +35,8 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -34,6 +47,8 @@ import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
@@ -48,14 +63,21 @@ public class MainActivity extends BridgeActivity {
 
     private static final int REQ_OPEN_FILES = 41001;
     private static final int REQ_MANAGE_STORAGE = 41002;
+    private static final int REQ_OPEN_FOLDER = 41003;
 
     private String pendingPickCallbackId;
+    private String pendingFolderCallbackId;
     private String serverToken;
     private volatile int serverPort = -1;
     private final CountDownLatch serverBoundLatch = new CountDownLatch(1);
     private ServerSocket loopbackSocket;
     private Thread serverThread;
     private volatile boolean serverRunning = false;
+
+    private volatile float safeTopDp = 0f;
+    private volatile float safeBottomDp = 0f;
+    private volatile float safeLeftDp = 0f;
+    private volatile float safeRightDp = 0f;
 
     private final ExecutorService jobExecutor = Executors.newCachedThreadPool();
     private final Map<String, AtomicBoolean> activeJobs = new ConcurrentHashMap<>();
@@ -64,6 +86,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        setupEdgeToEdge();
         startLoopbackSaveServer();
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView wv = this.bridge.getWebView();
@@ -72,6 +95,51 @@ public class MainActivity extends BridgeActivity {
             ws.setAllowFileAccess(true);
             wv.addJavascriptInterface(new FinalRomNativeBridge(), "FinalRomAndroid");
         }
+    }
+
+    private void setupEdgeToEdge() {
+        Window window = getWindow();
+        WindowCompat.setDecorFitsSystemWindows(window, false);
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.setNavigationBarContrastEnforced(false);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(lp);
+        }
+
+        View decor = window.getDecorView();
+        ViewCompat.setOnApplyWindowInsetsListener(decor, (v, windowInsets) -> {
+            Insets bars = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+            );
+            float density = Math.max(1f, getResources().getDisplayMetrics().density);
+            safeTopDp = Math.round((bars.top / density) * 10f) / 10f;
+            safeBottomDp = Math.round((bars.bottom / density) * 10f) / 10f;
+            safeLeftDp = Math.round((bars.left / density) * 10f) / 10f;
+            safeRightDp = Math.round((bars.right / density) * 10f) / 10f;
+            pushSafeAreaVarsToWeb();
+            return windowInsets;
+        });
+        ViewCompat.requestApplyInsets(decor);
+    }
+
+    private void pushSafeAreaVarsToWeb() {
+        String js = String.format(
+            Locale.US,
+            "(function(){var r=document.documentElement.style;"
+                + "r.setProperty('--safe-top','%.1fpx');"
+                + "r.setProperty('--safe-bottom','%.1fpx');"
+                + "r.setProperty('--safe-left','%.1fpx');"
+                + "r.setProperty('--safe-right','%.1fpx');})();",
+            safeTopDp, safeBottomDp, safeLeftDp, safeRightDp
+        );
+        emitToWeb(js);
     }
 
     @Override
@@ -116,12 +184,110 @@ public class MainActivity extends BridgeActivity {
             }
             return;
         }
+        if (requestCode == REQ_OPEN_FOLDER) {
+            String cbId = pendingFolderCallbackId;
+            pendingFolderCallbackId = null;
+            if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
+                if (cbId != null) {
+                    emitToWeb("window.__finalRomFolderPicked && window.__finalRomFolderPicked(" + JSONObject.quote(cbId) + ", null)");
+                }
+                return;
+            }
+            final Uri treeUri = data.getData();
+            try {
+                getContentResolver().takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception ignored) {
+            }
+            jobExecutor.execute(() -> {
+                JSONObject info = summarizePickedFolder(treeUri);
+                if (cbId != null) {
+                    String quoted = info != null ? ("JSON.parse(" + JSONObject.quote(info.toString()) + ")") : "null";
+                    emitToWeb("window.__finalRomFolderPicked && window.__finalRomFolderPicked(" + JSONObject.quote(cbId) + ", " + quoted + ")");
+                }
+            });
+            return;
+        }
         if (requestCode == REQ_MANAGE_STORAGE) {
             boolean granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager();
             emitToWeb("window.__finalRomStoragePermissionChanged && window.__finalRomStoragePermissionChanged(" + granted + ")");
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    private JSONObject summarizePickedFolder(Uri treeUri) {
+        try {
+            String folderName = "folder";
+            long[] counts = new long[2]; // [fileCount, totalBytes]
+            File directDir = FinalRomNativeOutput.resolveSourceFileOrDir(getApplicationContext(), treeUri);
+            if (directDir != null && directDir.isDirectory() && directDir.canRead()) {
+                folderName = directDir.getName();
+                walkDiskSummary(directDir, counts);
+            } else {
+                String docId = DocumentsContract.getTreeDocumentId(treeUri);
+                if (docId != null) {
+                    int slash = Math.max(docId.lastIndexOf('/'), docId.lastIndexOf(':'));
+                    if (slash >= 0 && slash + 1 < docId.length()) {
+                        folderName = docId.substring(slash + 1);
+                    } else if (!docId.isEmpty()) {
+                        folderName = docId;
+                    }
+                }
+                walkSafSummary(getContentResolver(), treeUri, docId, counts);
+            }
+            return new JSONObject()
+                .put("uri", treeUri.toString())
+                .put("name", folderName)
+                .put("fileCount", counts[0])
+                .put("totalBytes", counts[1]);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static void walkDiskSummary(File dir, long[] counts) {
+        File[] list = dir.listFiles();
+        if (list == null) return;
+        for (File f : list) {
+            String n = f.getName();
+            if (n.startsWith("._") || ".DS_Store".equalsIgnoreCase(n) || "Thumbs.db".equalsIgnoreCase(n)) continue;
+            if (f.isDirectory()) {
+                walkDiskSummary(f, counts);
+            } else if (f.isFile()) {
+                counts[0]++;
+                counts[1] += f.length();
+            }
+        }
+    }
+
+    private static void walkSafSummary(ContentResolver resolver, Uri treeUri, String docId, long[] counts) {
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId);
+        try (Cursor c = resolver.query(
+            childrenUri,
+            new String[]{
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE
+            },
+            null, null, null
+        )) {
+            if (c == null) return;
+            while (c.moveToNext()) {
+                String cId = c.getString(0);
+                String n = c.getString(1);
+                String mime = c.getString(2);
+                long sz = c.getLong(3);
+                if (n == null || n.startsWith("._") || ".DS_Store".equalsIgnoreCase(n)) continue;
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    walkSafSummary(resolver, treeUri, cId, counts);
+                } else {
+                    counts[0]++;
+                    counts[1] += Math.max(0L, sz);
+                }
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     private void addUriMeta(ContentResolver resolver, Uri uri, JSONArray arr) {
@@ -230,6 +396,8 @@ public class MainActivity extends BridgeActivity {
             String token = uri.getQueryParameter("token");
             String name = uri.getQueryParameter("name");
             String mime = uri.getQueryParameter("mime");
+            String sourceUriStr = uri.getQueryParameter("sourceUri");
+            Uri sourceUri = (sourceUriStr != null && !sourceUriStr.isEmpty()) ? Uri.parse(sourceUriStr) : null;
 
             if (!"POST".equalsIgnoreCase(method) || token == null || !token.equals(serverToken) || contentLength < 0) {
                 String resp = "HTTP/1.1 403 Forbidden\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
@@ -238,7 +406,7 @@ public class MainActivity extends BridgeActivity {
             }
 
             String savedLabel;
-            try (FinalRomNativeOutput out = FinalRomNativeOutput.open(getApplicationContext(), name, mime)) {
+            try (FinalRomNativeOutput out = FinalRomNativeOutput.open(getApplicationContext(), name, mime, sourceUri)) {
                 FileChannel ch = out.getChannel();
                 byte[] buf = new byte[1024 * 1024];
                 long remaining = contentLength;
@@ -281,6 +449,31 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public boolean isNativeAndroid() {
             return true;
+        }
+
+        @JavascriptInterface
+        public String getSafeAreaInsets() {
+            try {
+                return new JSONObject()
+                    .put("top", safeTopDp)
+                    .put("bottom", safeBottomDp)
+                    .put("left", safeLeftDp)
+                    .put("right", safeRightDp)
+                    .toString();
+            } catch (Exception e) {
+                return "{\"top\":0,\"bottom\":0,\"left\":0,\"right\":0}";
+            }
+        }
+
+        @JavascriptInterface
+        public void setSystemBarsTheme(boolean isLight) {
+            runOnUiThread(() -> {
+                WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                if (ctrl != null) {
+                    ctrl.setAppearanceLightStatusBars(isLight);
+                    ctrl.setAppearanceLightNavigationBars(isLight);
+                }
+            });
         }
 
         @JavascriptInterface
@@ -334,6 +527,39 @@ public class MainActivity extends BridgeActivity {
                 intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
                 startActivityForResult(intent, REQ_OPEN_FILES);
             });
+        }
+
+        @JavascriptInterface
+        public void pickNativeFolder(String callbackId) {
+            pendingFolderCallbackId = callbackId;
+            runOnUiThread(() -> {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                intent.addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                );
+                startActivityForResult(intent, REQ_OPEN_FOLDER);
+            });
+        }
+
+        @JavascriptInterface
+        public String readNativeTextFile(String uriStr) {
+            try (InputStream is = getContentResolver().openInputStream(Uri.parse(uriStr))) {
+                if (is == null) return "";
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                byte[] buf = new byte[16384];
+                int n;
+                int total = 0;
+                while ((n = is.read(buf)) > 0) {
+                    baos.write(buf, 0, n);
+                    total += n;
+                    if (total > 2 * 1024 * 1024) break;
+                }
+                return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+            } catch (Exception e) {
+                return "";
+            }
         }
 
         @JavascriptInterface
@@ -400,20 +626,37 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public String verifyNativePatch(String patchUriStr, String patchName, String romUriStr) {
+            return FinalRomPatcherEngine.verifyPatchCompatibility(
+                getApplicationContext(),
+                Uri.parse(patchUriStr),
+                patchName,
+                Uri.parse(romUriStr)
+            );
+        }
+
+        @JavascriptInterface
+        public String inspectNativeXbox(String uriStr) {
+            return FinalRomXboxEngine.inspectXboxImage(getApplicationContext(), Uri.parse(uriStr));
+        }
+
+        @JavascriptInterface
+        public String inspectNativeSwitch(String uriStr, String name) {
+            return FinalRomSwitchEngine.inspectContainer(getApplicationContext(), Uri.parse(uriStr), name);
+        }
+
+        @JavascriptInterface
         public void startNative3dsJob(String jobId, String action, String uriStr, String outputName, String keysText, boolean trim) {
             AtomicBoolean cancelled = new AtomicBoolean(false);
             activeJobs.put(jobId, cancelled);
             jobExecutor.execute(() -> {
-                FinalRomCrypto3ds.ProgressCallback cb = (frac, msg) ->
-                    emitToWeb("window.__finalRomJobProgress && window.__finalRomJobProgress("
-                        + JSONObject.quote(jobId) + "," + frac + "," + JSONObject.quote(msg) + ")");
-
+                FinalRomCrypto3ds.ProgressCallback cb = (frac, msg) -> emitProgress(jobId, frac, msg);
                 try {
                     Uri uri = Uri.parse(uriStr);
                     FinalRomCrypto3ds.ThreeDsKeys keys = FinalRomCrypto3ds.parseKeys(keysText);
 
                     if ("decrypt".equals(action) || "encrypt".equals(action)) {
-                        try (FinalRomNativeOutput out = FinalRomNativeOutput.open(getApplicationContext(), outputName, "application/octet-stream")) {
+                        try (FinalRomNativeOutput out = FinalRomNativeOutput.open(getApplicationContext(), outputName, "application/octet-stream", uri)) {
                             boolean processed = FinalRomCrypto3ds.process3dsRom(
                                 getApplicationContext(), uri, "encrypt".equals(action), trim, keys, out, cancelled, cb
                             );
@@ -427,14 +670,14 @@ public class MainActivity extends BridgeActivity {
                             emitDone(jobId, true, saved, out.getFilename(), "{}");
                         }
                     } else if ("toCia".equals(action)) {
-                        try (FinalRomNativeOutput out = FinalRomNativeOutput.open(getApplicationContext(), outputName, "application/octet-stream")) {
+                        try (FinalRomNativeOutput out = FinalRomNativeOutput.open(getApplicationContext(), outputName, "application/octet-stream", uri)) {
                             FinalRomCrypto3ds.convert3dsToCia(getApplicationContext(), uri, keys, out, cancelled, cb);
                             String saved = out.commit();
                             showToast("Salvo em " + saved);
                             emitDone(jobId, true, saved, out.getFilename(), "{}");
                         }
                     } else if ("to3ds".equals(action)) {
-                        try (FinalRomNativeOutput out = FinalRomNativeOutput.open(getApplicationContext(), outputName, "application/octet-stream")) {
+                        try (FinalRomNativeOutput out = FinalRomNativeOutput.open(getApplicationContext(), outputName, "application/octet-stream", uri)) {
                             FinalRomCrypto3ds.convertCiaTo3ds(getApplicationContext(), uri, keys, out, cancelled, cb);
                             String saved = out.commit();
                             showToast("Salvo em " + saved);
@@ -444,8 +687,7 @@ public class MainActivity extends BridgeActivity {
                         emitDone(jobId, false, "", "", "{\"error\":\"Unknown 3DS action\"}");
                     }
                 } catch (Exception e) {
-                    String errMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-                    emitDone(jobId, false, "", "", "{\"error\":" + JSONObject.quote(errMsg) + ",\"cancelled\":" + cancelled.get() + "}");
+                    emitError(jobId, e, cancelled.get());
                 } finally {
                     activeJobs.remove(jobId);
                 }
@@ -457,13 +699,10 @@ public class MainActivity extends BridgeActivity {
             AtomicBoolean cancelled = new AtomicBoolean(false);
             activeJobs.put(jobId, cancelled);
             jobExecutor.execute(() -> {
-                FinalRomChdEngine.ProgressCallback cb = (frac, msg) ->
-                    emitToWeb("window.__finalRomJobProgress && window.__finalRomJobProgress("
-                        + JSONObject.quote(jobId) + "," + frac + "," + JSONObject.quote(msg) + ")");
-
+                FinalRomChdEngine.ProgressCallback cb = (frac, msg) -> emitProgress(jobId, frac, msg);
                 try {
                     Uri uri = Uri.parse(uriStr);
-                    try (FinalRomNativeOutput out = FinalRomNativeOutput.open(getApplicationContext(), outputName, "application/octet-stream")) {
+                    try (FinalRomNativeOutput out = FinalRomNativeOutput.open(getApplicationContext(), outputName, "application/octet-stream", uri)) {
                         if ("create".equals(action)) {
                             FinalRomChdEngine.createChd(getApplicationContext(), uri, isDvd, out, cancelled, cb);
                         } else {
@@ -474,8 +713,134 @@ public class MainActivity extends BridgeActivity {
                         emitDone(jobId, true, saved, out.getFilename(), "{}");
                     }
                 } catch (Exception e) {
-                    String errMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-                    emitDone(jobId, false, "", "", "{\"error\":" + JSONObject.quote(errMsg) + ",\"cancelled\":" + cancelled.get() + "}");
+                    emitError(jobId, e, cancelled.get());
+                } finally {
+                    activeJobs.remove(jobId);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void startNativePatchJob(
+            String jobId,
+            String romUriStr,
+            String patchUriStr,
+            String patchName,
+            String outputName,
+            boolean ignoreChecksum
+        ) {
+            AtomicBoolean cancelled = new AtomicBoolean(false);
+            activeJobs.put(jobId, cancelled);
+            jobExecutor.execute(() -> {
+                FinalRomPatcherEngine.ProgressCallback cb = (frac, msg) -> emitProgress(jobId, frac, msg);
+                try {
+                    Uri romUri = Uri.parse(romUriStr);
+                    Uri patchUri = Uri.parse(patchUriStr);
+                    String resJson = FinalRomPatcherEngine.applyPatch(
+                        getApplicationContext(),
+                        romUri,
+                        patchUri,
+                        patchName,
+                        outputName,
+                        ignoreChecksum,
+                        cancelled,
+                        cb
+                    );
+                    JSONObject obj = new JSONObject(resJson);
+                    String saved = obj.optString("savedPath", "");
+                    String outName = obj.optString("outputName", outputName);
+                    showToast("Salvo em " + saved);
+                    emitDone(jobId, true, saved, outName, resJson);
+                } catch (Exception e) {
+                    emitError(jobId, e, cancelled.get());
+                } finally {
+                    activeJobs.remove(jobId);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void startNativeXboxJob(String jobId, String action, String uriStr, String name) {
+            AtomicBoolean cancelled = new AtomicBoolean(false);
+            activeJobs.put(jobId, cancelled);
+            jobExecutor.execute(() -> {
+                FinalRomXboxEngine.ProgressCallback cb = (frac, msg) -> emitProgress(jobId, frac, msg);
+                try {
+                    Uri uri = Uri.parse(uriStr);
+                    if ("unpack".equals(action)) {
+                        String stem = stripExt(name, "xbox-game");
+                        String saved = FinalRomXboxEngine.unpackXbox(getApplicationContext(), uri, stem, cancelled, cb);
+                        showToast("Salvo em " + saved);
+                        emitDone(jobId, true, saved, stem, "{}");
+                    } else if ("pack".equals(action)) {
+                        String saved = FinalRomXboxEngine.packFolderToXiso(getApplicationContext(), uri, name, cancelled, cb);
+                        showToast("Salvo em " + saved);
+                        emitDone(jobId, true, saved, name + ".iso", "{}");
+                    } else {
+                        emitDone(jobId, false, "", "", "{\"error\":\"Unknown Xbox action\"}");
+                    }
+                } catch (Exception e) {
+                    emitError(jobId, e, cancelled.get());
+                } finally {
+                    activeJobs.remove(jobId);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void startNativeSwitchJob(
+            String jobId,
+            String action,
+            String urisJson,
+            String namesJson,
+            String outputName,
+            String keysText
+        ) {
+            AtomicBoolean cancelled = new AtomicBoolean(false);
+            activeJobs.put(jobId, cancelled);
+            jobExecutor.execute(() -> {
+                FinalRomSwitchEngine.ProgressCallback cb = (frac, msg) -> emitProgress(jobId, frac, msg);
+                try {
+                    JSONArray uriArr = new JSONArray(urisJson);
+                    JSONArray nameArr = new JSONArray(namesJson);
+                    List<Uri> uris = new ArrayList<>(uriArr.length());
+                    List<String> names = new ArrayList<>(nameArr.length());
+                    for (int i = 0; i < uriArr.length(); i++) {
+                        uris.add(Uri.parse(uriArr.getString(i)));
+                        names.add(i < nameArr.length() ? nameArr.getString(i) : ("file" + i));
+                    }
+
+                    String resJson;
+                    if ("merge".equals(action)) {
+                        resJson = FinalRomSwitchEngine.mergePackages(
+                            getApplicationContext(), uris, names, outputName, cancelled, cb
+                        );
+                    } else if ("toFolder".equals(action)) {
+                        String stem = stripExt(names.get(0), "switch-game") + "_folder";
+                        resJson = FinalRomSwitchEngine.extractToFolder(
+                            getApplicationContext(), uris, names, keysText, stem, cancelled, cb
+                        );
+                    } else if ("fromFolder".equals(action)) {
+                        resJson = FinalRomSwitchEngine.packFolderToNsp(
+                            getApplicationContext(), uris.get(0), names.get(0), keysText, cancelled, cb
+                        );
+                    } else if ("split".equals(action) || "unmerge".equals(action)) {
+                        String stem = stripExt(names.get(0), "switch-game");
+                        resJson = FinalRomSwitchEngine.splitPackage(
+                            getApplicationContext(), uris.get(0), stem, cancelled, cb
+                        );
+                    } else {
+                        emitDone(jobId, false, "", "", "{\"error\":\"Unknown Switch action\"}");
+                        return;
+                    }
+
+                    JSONObject obj = new JSONObject(resJson);
+                    String saved = obj.optString("savedPath", "");
+                    String outName = obj.optString("outputName", outputName);
+                    showToast("Salvo em " + saved);
+                    emitDone(jobId, true, saved, outName, resJson);
+                } catch (Exception e) {
+                    emitError(jobId, e, cancelled.get());
                 } finally {
                     activeJobs.remove(jobId);
                 }
@@ -533,6 +898,22 @@ public class MainActivity extends BridgeActivity {
         public void abortDownload(String id) {
             FinalRomNativeOutput out = legacyStreamSessions.remove(id);
             if (out != null) out.close();
+        }
+
+        private String stripExt(String name, String fallback) {
+            if (name == null || name.trim().isEmpty()) return fallback;
+            int dot = name.lastIndexOf('.');
+            return dot > 0 ? name.substring(0, dot) : name;
+        }
+
+        private void emitProgress(String jobId, double frac, String msg) {
+            emitToWeb("window.__finalRomJobProgress && window.__finalRomJobProgress("
+                + JSONObject.quote(jobId) + "," + frac + "," + JSONObject.quote(msg) + ")");
+        }
+
+        private void emitError(String jobId, Exception e, boolean isCancelled) {
+            String errMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            emitDone(jobId, false, "", "", "{\"error\":" + JSONObject.quote(errMsg) + ",\"cancelled\":" + isCancelled + "}");
         }
 
         private void showToast(String msg) {

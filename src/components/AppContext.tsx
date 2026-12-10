@@ -125,7 +125,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       {children}
 
       {/* Floating iOS Liquid Glass Snackbars */}
-      <div className="pointer-events-none fixed bottom-24 left-0 right-0 z-50 flex flex-col items-center gap-2 px-4 sm:bottom-6">
+      <div className="safe-snackbar-container pointer-events-none fixed left-0 right-0 z-50 flex flex-col items-center gap-2 px-4">
         {snacks.map((s) => {
           const isAlert = s.kind === 'error' || s.kind === 'warning';
           const style: React.CSSProperties = isAlert

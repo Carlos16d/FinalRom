@@ -28,13 +28,25 @@ import {
   SwitchContainerEntry,
   validateProdKeys,
 } from '../engines/switchTools';
-import { downloadBlobAsync, formatBytes, getExtension } from '../utils/format';
+import {
+  inspectNativeSwitch,
+  isNativeAndroid,
+  pickNativeFiles,
+  pickNativeFolder,
+  readNativeTextFile,
+  runNativeSwitchJob,
+} from '../utils/androidNative';
+import { downloadBlobAsync, formatBytes, getExtension, getStem } from '../utils/format';
 
 type SwitchAction = 'merge' | 'toFolder' | 'fromFolder' | 'unmerge' | 'compress' | 'decompress';
 
+type SwitchFileSource =
+  | { kind: 'web'; name: string; size: number; file: File }
+  | { kind: 'native'; name: string; size: number; uri: string };
+
 interface QueuedSwitchFile {
   id: string;
-  file: File;
+  source: SwitchFileSource;
   entries?: SwitchContainerEntry[];
   error?: string;
 }
@@ -42,8 +54,10 @@ interface QueuedSwitchFile {
 interface QueuedSwitchFolder {
   id: string;
   name: string;
-  files: File[];
+  fileCount: number;
   totalBytes: number;
+  files?: File[];
+  nativeUri?: string;
 }
 
 const STORAGE_SWITCH_KEYS_TEXT = 'finalrom_switch_keys_text_v1';
@@ -51,6 +65,7 @@ const STORAGE_SWITCH_KEYS_NAME = 'finalrom_switch_keys_name_v1';
 
 export const SwitchTab: React.FC = () => {
   const { locale, t, showError, showInfo, showSaved } = useApp();
+  const [nativeAndroid] = useState(() => isNativeAndroid());
 
   const [action, setAction] = useState<SwitchAction>('merge');
   const [mergeFiles, setMergeFiles] = useState<QueuedSwitchFile[]>([]);
@@ -132,7 +147,7 @@ export const SwitchTab: React.FC = () => {
     }
   };
 
-  const addFiles = (files: File[]) => {
+  const addWebFiles = (files: File[]) => {
     if (action === 'fromFolder') return;
     const allowed = allowedExtsFor(action);
     const valid = files.filter((f) => allowed.includes(getExtension(f.name)));
@@ -141,17 +156,20 @@ export const SwitchTab: React.FC = () => {
       return;
     }
 
-    const added: QueuedSwitchFile[] = [];
+    const added: Array<{ id: string; file: File }> = [];
     setCurrentList((prev) => {
-      const seen = new Set(prev.map((q) => `${q.file.name}:${q.file.size}`));
+      const seen = new Set(prev.map((q) => `${q.source.name}:${q.source.size}`));
+      const next = [...prev];
       for (const f of valid) {
         const key = `${f.name}:${f.size}`;
         if (!seen.has(key)) {
           seen.add(key);
-          added.push({ id: `${key}-${Math.random().toString(36).slice(2)}`, file: f });
+          const id = `${key}-${Math.random().toString(36).slice(2)}`;
+          added.push({ id, file: f });
+          next.push({ id, source: { kind: 'web', name: f.name, size: f.size, file: f } });
         }
       }
-      return [...prev, ...added];
+      return next;
     });
 
     for (const item of added) {
@@ -178,6 +196,38 @@ export const SwitchTab: React.FC = () => {
     }
   };
 
+  const handleNativeBrowseFiles = async () => {
+    if (action === 'fromFolder') return;
+    const picked = await pickNativeFiles(true);
+    if (picked.length === 0) return;
+
+    const allowed = allowedExtsFor(action);
+    const valid = picked.filter((f) => allowed.includes(getExtension(f.name)));
+    if (valid.length === 0) {
+      showError(t('errInvalidFileType'));
+      return;
+    }
+
+    const added: QueuedSwitchFile[] = [];
+    setCurrentList((prev) => {
+      const seen = new Set(prev.map((q) => `${q.source.name}:${q.source.size}`));
+      for (const f of valid) {
+        const key = `${f.name}:${f.size}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          const insp = inspectNativeSwitch(f.uri, f.name);
+          added.push({
+            id: `${key}-${Math.random().toString(36).slice(2)}`,
+            source: { kind: 'native', name: f.name, size: f.size, uri: f.uri },
+            entries: insp.entries,
+            error: insp.error,
+          });
+        }
+      }
+      return [...prev, ...added];
+    });
+  };
+
   const handleFolderDropped = (dropped: DroppedFolder) => {
     if (!dropped.name || dropped.files.length === 0) {
       showError(t('xboxNeedFolder'));
@@ -190,6 +240,7 @@ export const SwitchTab: React.FC = () => {
         id: `${dropped.name}-${Math.random().toString(36).slice(2)}`,
         name: dropped.name,
         files: dropped.files,
+        fileCount: dropped.files.length,
         totalBytes,
       },
     ]);
@@ -207,23 +258,59 @@ export const SwitchTab: React.FC = () => {
         id: `${folderName}-${Math.random().toString(36).slice(2)}`,
         name: folderName,
         files,
+        fileCount: files.length,
         totalBytes,
       },
     ]);
   };
 
+  const handleNativeBrowseFolder = async () => {
+    const folder = await pickNativeFolder();
+    if (!folder) return;
+    setFromFolderQueue((prev) => [
+      ...prev,
+      {
+        id: `${folder.uri}-${Date.now()}`,
+        name: folder.name,
+        fileCount: folder.fileCount,
+        totalBytes: folder.totalBytes,
+        nativeUri: folder.uri,
+      },
+    ]);
+  };
+
+  const applyKeysText = (name: string, text: string) => {
+    const info = validateProdKeys(text);
+    if (info.keyCount === 0) {
+      throw new Error('No valid keys found in prod.keys');
+    }
+    localStorage.setItem(STORAGE_SWITCH_KEYS_TEXT, text);
+    localStorage.setItem(STORAGE_SWITCH_KEYS_NAME, name);
+    setKeysText(text);
+    setKeysName(`${name} (${info.keyCount} keys)`);
+    setKeysValid(info.hasHeaderKey);
+  };
+
   const handlePickKeys = async (file: File) => {
     try {
       const text = await file.text();
-      const info = validateProdKeys(text);
-      if (info.keyCount === 0) {
-        throw new Error('No valid keys found in prod.keys');
-      }
-      localStorage.setItem(STORAGE_SWITCH_KEYS_TEXT, text);
-      localStorage.setItem(STORAGE_SWITCH_KEYS_NAME, file.name);
-      setKeysText(text);
-      setKeysName(`${file.name} (${info.keyCount} keys)`);
-      setKeysValid(info.hasHeaderKey);
+      applyKeysText(file.name, text);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleBrowseKeys = async () => {
+    if (!nativeAndroid) {
+      keysInputRef.current?.click();
+      return;
+    }
+    const picked = await pickNativeFiles(false);
+    if (picked.length === 0) return;
+    const f = picked[0];
+    try {
+      const text = readNativeTextFile(f.uri);
+      applyKeysText(f.name, text);
     } catch (err) {
       showError(err instanceof Error ? err.message : String(err));
     }
@@ -248,14 +335,39 @@ export const SwitchTab: React.FC = () => {
     setProgress({ message: t('statusMerging'), fraction: 0 });
     const start = performance.now();
     try {
-      const res = await mergeSwitchPackages(
-        mergeFiles.map((m) => m.file),
-        (message, fraction) => setProgress({ message, fraction }),
-        ctrl.signal,
-      );
-      const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
-      const dur = ((performance.now() - start) / 1000).toFixed(2);
-      showSaved(saved.savedPath || res.outputName, res.outputBlob, `${dur}s · ${res.memberCount} files`);
+      const allNative = mergeFiles.every((m) => m.source.kind === 'native');
+      if (allNative) {
+        const first = mergeFiles[0].source as { kind: 'native'; name: string; uri: string };
+        const outputName = `${getStem(first.name)}_merged.nsp`;
+        const res = await runNativeSwitchJob({
+          action: 'merge',
+          uris: mergeFiles.map((m) => (m.source as { uri: string }).uri),
+          names: mergeFiles.map((m) => m.source.name),
+          outputName,
+          signal: ctrl.signal,
+          onProgress: (fraction, message) => setProgress({ message, fraction }),
+        });
+        const dur = ((performance.now() - start) / 1000).toFixed(2);
+        const count = res.memberCount ?? 0;
+        showSaved(
+          res.savedPath || res.outputName,
+          undefined,
+          `${dur}s${count ? ` · ${count} files` : ''}`,
+        );
+      } else {
+        const res = await mergeSwitchPackages(
+          mergeFiles.map((m) => (m.source as { file: File }).file),
+          (message, fraction) => setProgress({ message, fraction }),
+          ctrl.signal,
+        );
+        const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
+        const dur = ((performance.now() - start) / 1000).toFixed(2);
+        showSaved(
+          saved.savedPath || res.outputName,
+          res.outputBlob,
+          `${dur}s · ${res.memberCount} files`,
+        );
+      }
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
         showError(err instanceof Error ? err.message : String(err));
@@ -279,23 +391,43 @@ export const SwitchTab: React.FC = () => {
     const start = performance.now();
 
     try {
-      const res = await extractSwitchExeFsRomFsZip(
-        toFolderFiles.map((q) => q.file),
-        keysText,
-        (msg, frac) =>
-          setProgress({
-            message: `${t('switchStatusUnpacking')} · ${msg}`,
-            fraction: frac,
-          }),
-        ctrl.signal,
-      );
-      const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
-      const dur = ((performance.now() - start) / 1000).toFixed(2);
-      showSaved(
-        saved.savedPath || res.outputName,
-        res.outputBlob,
-        `${dur}s · ${res.entryCount} files${res.appliedUpdate ? ' · Update applied' : ''}`,
-      );
+      const allNative = toFolderFiles.every((q) => q.source.kind === 'native');
+      if (allNative) {
+        const first = toFolderFiles[0].source;
+        const res = await runNativeSwitchJob({
+          action: 'toFolder',
+          uris: toFolderFiles.map((q) => (q.source as { uri: string }).uri),
+          names: toFolderFiles.map((q) => q.source.name),
+          outputName: `${getStem(first.name)}_folder`,
+          keysText,
+          signal: ctrl.signal,
+          onProgress: (fraction, message) => setProgress({ message, fraction }),
+        });
+        const dur = ((performance.now() - start) / 1000).toFixed(2);
+        showSaved(
+          res.savedPath || res.outputName,
+          undefined,
+          `${dur}s${res.entryCount ? ` · ${res.entryCount} files` : ''}${res.appliedUpdate ? ' · Update applied' : ''}`,
+        );
+      } else {
+        const res = await extractSwitchExeFsRomFsZip(
+          toFolderFiles.map((q) => (q.source as { file: File }).file),
+          keysText,
+          (msg, frac) =>
+            setProgress({
+              message: `${t('switchStatusUnpacking')} · ${msg}`,
+              fraction: frac,
+            }),
+          ctrl.signal,
+        );
+        const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
+        const dur = ((performance.now() - start) / 1000).toFixed(2);
+        showSaved(
+          saved.savedPath || res.outputName,
+          res.outputBlob,
+          `${dur}s · ${res.entryCount} files${res.appliedUpdate ? ' · Update applied' : ''}`,
+        );
+      }
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
         showError(err instanceof Error ? err.message : String(err));
@@ -314,7 +446,7 @@ export const SwitchTab: React.FC = () => {
     const total = fromFolderQueue.length;
     const start = performance.now();
     let ok = 0;
-    let lastOut: { blob: Blob; name: string; count: number } | null = null;
+    let lastOut: { blob?: Blob; name: string; count?: number } | null = null;
 
     try {
       for (let i = 0; i < total; i++) {
@@ -324,29 +456,103 @@ export const SwitchTab: React.FC = () => {
           message: `${t('switchStatusPacking')} (${i + 1}/${total})`,
           fraction: i / total,
         });
-        const res = await packFolderToNsp(
-          folder.files,
-          folder.name,
-          (msg, frac) =>
-            setProgress({
-              message: `${t('switchStatusPacking')} · ${msg}`,
-              fraction: (i + frac) / total,
-            }),
-          ctrl.signal,
-          keysText ?? undefined,
-        );
-        const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
-        lastOut = {
-          blob: res.outputBlob,
-          name: saved.savedPath || res.outputName,
-          count: res.entryCount,
-        };
-        ok++;
+        if (folder.nativeUri) {
+          const res = await runNativeSwitchJob({
+            action: 'fromFolder',
+            uris: [folder.nativeUri],
+            names: [folder.name],
+            outputName: `${folder.name}.nsp`,
+            keysText: keysText ?? '',
+            signal: ctrl.signal,
+            onProgress: (frac, msg) =>
+              setProgress({
+                message: msg || t('switchStatusPacking'),
+                fraction: (i + frac) / total,
+              }),
+          });
+          lastOut = {
+            name: res.savedPath || res.outputName,
+            count: res.entryCount,
+          };
+          ok++;
+        } else if (folder.files) {
+          const res = await packFolderToNsp(
+            folder.files,
+            folder.name,
+            (msg, frac) =>
+              setProgress({
+                message: `${t('switchStatusPacking')} · ${msg}`,
+                fraction: (i + frac) / total,
+              }),
+            ctrl.signal,
+            keysText ?? undefined,
+          );
+          const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
+          lastOut = {
+            blob: res.outputBlob,
+            name: saved.savedPath || res.outputName,
+            count: res.entryCount,
+          };
+          ok++;
+        }
       }
       if (!ctrl.signal.aborted && ok > 0) {
         const dur = ((performance.now() - start) / 1000).toFixed(2);
         if (total === 1 && lastOut) {
-          showSaved(lastOut.name, lastOut.blob, `${dur}s · ${lastOut.count} files`);
+          showSaved(
+            lastOut.name,
+            lastOut.blob,
+            `${dur}s${lastOut.count ? ` · ${lastOut.count} files` : ''}`,
+          );
+        } else {
+          showInfo(`${t('queueDoneSummary', { ok, total })} (${dur}s)`);
+        }
+      }
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') {
+        showError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setRunning(false);
+      abortRef.current = null;
+    }
+  };
+
+  const handleSplit = async () => {
+    if (splitFiles.length === 0) return;
+    if (!nativeAndroid || splitFiles[0].source.kind !== 'native') {
+      showInfo(t('switchNativeRequired'));
+      return;
+    }
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    setRunning(true);
+    const total = splitFiles.length;
+    const start = performance.now();
+    let ok = 0;
+    let lastOut = '';
+    let lastCount = 0;
+    try {
+      for (let i = 0; i < total; i++) {
+        if (ctrl.signal.aborted) break;
+        const item = splitFiles[i].source as { kind: 'native'; name: string; uri: string };
+        const res = await runNativeSwitchJob({
+          action: 'split',
+          uris: [item.uri],
+          names: [item.name],
+          outputName: item.name,
+          signal: ctrl.signal,
+          onProgress: (frac, msg) =>
+            setProgress({ message: msg || t('statusUnmerging'), fraction: (i + frac) / total }),
+        });
+        lastOut = res.savedPath || res.outputName;
+        lastCount = res.memberCount ?? 0;
+        ok++;
+      }
+      if (!ctrl.signal.aborted && ok > 0) {
+        const dur = ((performance.now() - start) / 1000).toFixed(2);
+        if (total === 1) {
+          showSaved(lastOut, undefined, `${dur}s${lastCount ? ` · ${lastCount} files` : ''}`);
         } else {
           showInfo(`${t('queueDoneSummary', { ok, total })} (${dur}s)`);
         }
@@ -382,7 +588,7 @@ export const SwitchTab: React.FC = () => {
   return (
     <DragDropZone
       hintText={hintText}
-      onFilesDropped={isFolderMode ? undefined : addFiles}
+      onFilesDropped={isFolderMode ? undefined : addWebFiles}
       onFolderDropped={isFolderMode ? handleFolderDropped : undefined}
       className="flex h-full flex-col"
     >
@@ -429,7 +635,7 @@ export const SwitchTab: React.FC = () => {
             accept={allowedExtsFor(action).map((e) => `.${e}`).join(',')}
             className="hidden"
             onChange={(e) => {
-              if (e.target.files) addFiles(Array.from(e.target.files));
+              if (e.target.files) addWebFiles(Array.from(e.target.files));
               e.target.value = '';
             }}
           />
@@ -447,9 +653,15 @@ export const SwitchTab: React.FC = () => {
           <button
             type="button"
             disabled={running}
-            onClick={() =>
-              isFolderMode ? folderInputRef.current?.click() : fileInputRef.current?.click()
-            }
+            onClick={() => {
+              if (isFolderMode) {
+                if (nativeAndroid) void handleNativeBrowseFolder();
+                else folderInputRef.current?.click();
+              } else {
+                if (nativeAndroid) void handleNativeBrowseFiles();
+                else fileInputRef.current?.click();
+              }
+            }}
             className="m3-filled-btn"
           >
             <Plus className="h-4 w-4" />
@@ -499,7 +711,7 @@ export const SwitchTab: React.FC = () => {
                         style={{ color: 'var(--md-on-surface-variant)' }}
                       >
                         {t('xboxFilesSummary', {
-                          files: folder.files.length,
+                          files: folder.fileCount,
                           size: formatBytes(folder.totalBytes, locale),
                         })}
                       </p>
@@ -533,7 +745,7 @@ export const SwitchTab: React.FC = () => {
                       <FileIcon className="h-4 w-4 shrink-0 opacity-80" />
                     )}
                     <div className="min-w-0">
-                      <p className="truncate text-sm font-medium">{item.file.name}</p>
+                      <p className="truncate text-sm font-medium">{item.source.name}</p>
                       <p
                         className="text-xs tabular-nums"
                         style={{
@@ -543,7 +755,7 @@ export const SwitchTab: React.FC = () => {
                         {item.error
                           ? item.error
                           : [
-                              formatBytes(item.file.size, locale),
+                              formatBytes(item.source.size, locale),
                               item.entries ? `${item.entries.length} entries` : null,
                             ]
                               .filter(Boolean)
@@ -556,7 +768,7 @@ export const SwitchTab: React.FC = () => {
                       <button
                         type="button"
                         onClick={() =>
-                          setInspectModal({ filename: item.file.name, entries: item.entries! })
+                          setInspectModal({ filename: item.source.name, entries: item.entries! })
                         }
                         className="glass-press flex min-h-[38px] min-w-[38px] items-center justify-center rounded-full opacity-80 hover:bg-white/10 hover:opacity-100 cursor-pointer"
                         title={t('switchInspectTitle')}
@@ -613,7 +825,7 @@ export const SwitchTab: React.FC = () => {
                   style={{
                     color: keysValid
                       ? 'var(--md-primary)'
-                      : action === 'fromFolder'
+                      : action === 'fromFolder' || action === 'unmerge'
                         ? 'var(--md-on-surface-variant)'
                         : 'var(--md-error)',
                   }}
@@ -623,13 +835,13 @@ export const SwitchTab: React.FC = () => {
                   style={{
                     color: keysValid
                       ? 'var(--md-on-surface)'
-                      : action === 'fromFolder'
+                      : action === 'fromFolder' || action === 'unmerge'
                         ? 'var(--md-on-surface-variant)'
                         : 'var(--md-error)',
                   }}
                 >
                   {keysName ||
-                    (action === 'fromFolder'
+                    (action === 'fromFolder' || action === 'unmerge'
                       ? t('switchKeysOptionalPack')
                       : t('switchKeysRequired'))}
                 </span>
@@ -640,14 +852,14 @@ export const SwitchTab: React.FC = () => {
                 className="hidden"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
-                  if (f) handlePickKeys(f);
+                  if (f) void handlePickKeys(f);
                   e.target.value = '';
                 }}
               />
               <button
                 type="button"
                 disabled={running}
-                onClick={() => keysInputRef.current?.click()}
+                onClick={() => void handleBrowseKeys()}
                 className="m3-outlined-btn shrink-0 !min-h-[38px] !py-1.5 !px-3.5 text-xs"
               >
                 {t('btnBrowseKeys')}
@@ -702,7 +914,7 @@ export const SwitchTab: React.FC = () => {
             <button
               type="button"
               disabled={mergeFiles.length < 2}
-              onClick={handleMerge}
+              onClick={() => void handleMerge()}
               className="m3-filled-btn"
             >
               {t('btnMerge')}
@@ -711,7 +923,7 @@ export const SwitchTab: React.FC = () => {
             <button
               type="button"
               disabled={toFolderFiles.length === 0 || !keysValid}
-              onClick={handleToFolder}
+              onClick={() => void handleToFolder()}
               className="m3-filled-btn"
             >
               {t('switchBtnToFolder')}
@@ -720,10 +932,19 @@ export const SwitchTab: React.FC = () => {
             <button
               type="button"
               disabled={fromFolderQueue.length === 0}
-              onClick={handleFromFolder}
+              onClick={() => void handleFromFolder()}
               className="m3-filled-btn"
             >
               {t('switchBtnFromFolder')}
+            </button>
+          ) : action === 'unmerge' ? (
+            <button
+              type="button"
+              disabled={splitFiles.length === 0}
+              onClick={() => void handleSplit()}
+              className="m3-filled-btn"
+            >
+              {t('btnUnmerge')}
             </button>
           ) : (
             <button
@@ -732,11 +953,7 @@ export const SwitchTab: React.FC = () => {
               onClick={() => showInfo(t('switchNativeRequired'))}
               className="m3-filled-btn"
             >
-              {action === 'unmerge'
-                ? t('btnUnmerge')
-                : action === 'compress'
-                  ? t('btnCompress')
-                  : t('btnDecompress')}
+              {action === 'compress' ? t('btnCompress') : t('btnDecompress')}
             </button>
           )}
         </div>

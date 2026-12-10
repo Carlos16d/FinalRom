@@ -80,6 +80,29 @@
   --md-on-success: #02200e;
   --md-warning: #fbbf24;
   --md-on-warning: #211400;
+
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+}
+
+.safe-top-header {
+  margin-top: calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 10px);
+}
+
+.safe-bottom-dock {
+  margin-bottom: calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 10px);
+}
+
+.safe-snackbar-container {
+  bottom: calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 84px);
+}
+
+@media (min-width: 640px) {
+  .safe-snackbar-container {
+    bottom: calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 24px);
+  }
 }
 
 html,

@@ -105,7 +105,7 @@ export const SettingsView: React.FC<{ onBack: () => void }> = ({ onBack }) => {
 
   return (
     <div className="flex h-full flex-col">
-      <header className="glass-floating-dock mx-3 mt-3 flex h-14 shrink-0 items-center gap-3 rounded-full px-3">
+      <header className="glass-floating-dock safe-top-header mx-3 flex h-14 shrink-0 items-center gap-3 rounded-full px-3">
         <button
           type="button"
           onClick={onBack}
@@ -118,7 +118,7 @@ export const SettingsView: React.FC<{ onBack: () => void }> = ({ onBack }) => {
       </header>
 
       <div className="flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-3xl space-y-5 p-4 pb-12">
+        <div className="mx-auto max-w-3xl space-y-5 p-4 pb-[calc(var(--safe-bottom,0px)+40px)]">
           {/* Appearance & Language (3 themes only, no accent color picker) */}
           <section className="glass-card glass-refract-rim space-y-4 p-5">
             <h2 className="text-sm font-bold uppercase tracking-wide opacity-80">

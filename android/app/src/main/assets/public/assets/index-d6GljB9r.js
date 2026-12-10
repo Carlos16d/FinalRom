@@ -12845,7 +12845,7 @@ var EN = {
 	chdThreadsCount: "{count} thread(s)",
 	xboxModeUnpack: "XISO → Folder",
 	xboxModePack: "Folder → XISO",
-	xboxModeUnpackDesc: "Extracts all game files (default.xbe, media…) from an XISO into folder format (.zip).",
+	xboxModeUnpackDesc: "Extracts all game files (default.xbe, media…) from an XISO directly into folder format in the source directory.",
 	xboxModePackDesc: "Builds an XISO (.iso) directly from a game folder.",
 	xboxAddFolder: "Add folder",
 	xboxEmptyImages: "Drag an Xbox .iso / .xiso here, or tap \"Browse\".",
@@ -12897,7 +12897,7 @@ var EN = {
 	creditB3ds: "For the b3DSDecrypt/Encrypt scripts upon which the 3DS decryption and encryption logic is based.",
 	creditXdvdfs: "For the XDVDFS (Original Xbox disc image) format and packing conventions that the Xbox tab follows.",
 	switchInspectTitle: "Inspect container",
-	switchNativeRequired: "NSZ/XCZ Zstandard recompression and single-NCA splitting require the native desktop or Android build. ExeFS+RomFS extraction (with update), Folder → NSP, Merging, and inspection run directly in your browser.",
+	switchNativeRequired: "NSZ/XCZ Zstandard recompression requires Zstandard native bindings. Merging, Split, ExeFS+RomFS extraction (with update), Folder → NSP, and inspection run natively.",
 	btnDownload: "Download"
 };
 var MAPS = {
@@ -13040,7 +13040,7 @@ var MAPS = {
 		chdThreadsCount: "{count} thread(s)",
 		xboxModeUnpack: "XISO → Pasta",
 		xboxModePack: "Pasta → XISO",
-		xboxModeUnpackDesc: "Extrai todos os arquivos do jogo (default.xbe, mídia…) de uma XISO para formato de pasta (.zip).",
+		xboxModeUnpackDesc: "Extrai todos os arquivos do jogo (default.xbe, mídia…) de uma XISO direto para pasta na mesma pasta do arquivo original.",
 		xboxModePackDesc: "Cria uma imagem XISO (.iso) diretamente a partir de uma pasta com os arquivos do jogo.",
 		xboxAddFolder: "Adicionar pasta",
 		xboxEmptyImages: "Arraste uma .iso / .xiso de Xbox até aqui ou toque em \"Adicionar arquivos\".",
@@ -13092,7 +13092,7 @@ var MAPS = {
 		creditB3ds: "Pelos scripts b3DSDecrypt/Encrypt, nos quais se baseia a lógica de descriptografia e criptografia do 3DS.",
 		creditXdvdfs: "Pelo formato XDVDFS (imagens de disco do Xbox original) e pelas convenções de empacotamento que a aba Xbox segue.",
 		switchInspectTitle: "Inspecionar conteúdo",
-		switchNativeRequired: "A recompressão NSZ/XCZ e a separação de NCAs exigem o app nativo (desktop ou Android). A extração ExeFS+RomFS (com atualização), Pasta → NSP, mesclagem e inspeção funcionam diretamente no navegador.",
+		switchNativeRequired: "A recompressão NSZ/XCZ (Zstandard) ainda não está disponível neste modo. Mesclar, Separar, Para Pasta (ExeFS+RomFS com atualização) e Pasta → NSP funcionam diretamente aqui.",
 		btnDownload: "Baixar"
 	},
 	es: {
@@ -13207,6 +13207,7 @@ function translate(locale, key, params) {
 }
 // src/utils/androidNative.ts
 var pendingPicks = /* @__PURE__ */ new Map();
+var pendingFolderPicks = /* @__PURE__ */ new Map();
 var pendingJobs = /* @__PURE__ */ new Map();
 var permissionListeners = /* @__PURE__ */ new Set();
 function ensureGlobalHooks() {
@@ -13216,6 +13217,13 @@ function ensureGlobalHooks() {
 		if (resolve) {
 			pendingPicks.delete(cbId);
 			resolve(Array.isArray(files) ? files : []);
+		}
+	};
+	if (!window.__finalRomFolderPicked) window.__finalRomFolderPicked = (cbId, folder) => {
+		const resolve = pendingFolderPicks.get(cbId);
+		if (resolve) {
+			pendingFolderPicks.delete(cbId);
+			resolve(folder && folder.uri ? folder : null);
 		}
 	};
 	if (!window.__finalRomJobProgress) window.__finalRomJobProgress = (jobId, fraction, message) => {
@@ -13228,7 +13236,8 @@ function ensureGlobalHooks() {
 		if (ok) cb.resolve({
 			alreadyDecrypted: Boolean(extra?.alreadyDecrypted),
 			savedPath: savedPath || "",
-			outputName: outputName || ""
+			outputName: outputName || "",
+			extra: extra ?? {}
 		});
 		else if (extra?.cancelled) {
 			const err = /* @__PURE__ */ new Error("Cancelled");
@@ -13247,6 +13256,25 @@ function isNativeAndroid() {
 	} catch {
 		return Boolean(window.FinalRomAndroid);
 	}
+}
+function syncSafeAreaFromNative() {
+	if (typeof window === "undefined" || !isNativeAndroid()) return;
+	try {
+		const raw = window.FinalRomAndroid?.getSafeAreaInsets?.();
+		if (!raw) return;
+		const parsed = JSON.parse(raw);
+		const root = document.documentElement.style;
+		if (typeof parsed.top === "number" && parsed.top >= 0) root.setProperty("--safe-top", `${parsed.top}px`);
+		if (typeof parsed.bottom === "number" && parsed.bottom >= 0) root.setProperty("--safe-bottom", `${parsed.bottom}px`);
+		if (typeof parsed.left === "number" && parsed.left >= 0) root.setProperty("--safe-left", `${parsed.left}px`);
+		if (typeof parsed.right === "number" && parsed.right >= 0) root.setProperty("--safe-right", `${parsed.right}px`);
+	} catch {}
+}
+function syncSystemBarsTheme(isLight) {
+	if (!isNativeAndroid()) return;
+	try {
+		window.FinalRomAndroid?.setSystemBarsTheme?.(isLight);
+	} catch {}
 }
 function getSaveServerInfo() {
 	if (typeof window === "undefined") return null;
@@ -13286,6 +13314,23 @@ function pickNativeFiles(multiple) {
 		window.FinalRomAndroid.pickNativeFiles(cbId, multiple);
 	});
 }
+function pickNativeFolder() {
+	if (!isNativeAndroid() || !window.FinalRomAndroid?.pickNativeFolder) return Promise.resolve(null);
+	ensureGlobalHooks();
+	const cbId = `folder-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+	return new Promise((resolve) => {
+		pendingFolderPicks.set(cbId, resolve);
+		window.FinalRomAndroid.pickNativeFolder(cbId);
+	});
+}
+function readNativeTextFile(uri) {
+	if (!isNativeAndroid() || !window.FinalRomAndroid?.readNativeTextFile) return "";
+	try {
+		return window.FinalRomAndroid.readNativeTextFile(uri) || "";
+	} catch {
+		return "";
+	}
+}
 function inspectNativeFile(uri) {
 	if (!isNativeAndroid() || !window.FinalRomAndroid?.inspectNativeFile) return {};
 	try {
@@ -13295,67 +13340,114 @@ function inspectNativeFile(uri) {
 		return {};
 	}
 }
+function verifyNativePatch(patchUri, patchName, romUri) {
+	if (!isNativeAndroid() || !window.FinalRomAndroid?.verifyNativePatch) return "unverifiable";
+	try {
+		const res = window.FinalRomAndroid.verifyNativePatch(patchUri, patchName, romUri);
+		if (res === "compatible" || res === "incompatible") return res;
+		return "unverifiable";
+	} catch {
+		return "unverifiable";
+	}
+}
+function inspectNativeXbox(uri) {
+	if (!isNativeAndroid() || !window.FinalRomAndroid?.inspectNativeXbox) return { error: "Native Xbox bridge unavailable" };
+	try {
+		const raw = window.FinalRomAndroid.inspectNativeXbox(uri);
+		return raw ? JSON.parse(raw) : { error: "Inspection failed" };
+	} catch {
+		return { error: "Inspection failed" };
+	}
+}
+function inspectNativeSwitch(uri, name) {
+	if (!isNativeAndroid() || !window.FinalRomAndroid?.inspectNativeSwitch) return { error: "Native Switch bridge unavailable" };
+	try {
+		const raw = window.FinalRomAndroid.inspectNativeSwitch(uri, name);
+		return raw ? JSON.parse(raw) : { error: "Inspection failed" };
+	} catch {
+		return { error: "Inspection failed" };
+	}
+}
 function makeJobId(prefix) {
 	return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
-function runNative3dsJob(params) {
-	if (!isNativeAndroid() || !window.FinalRomAndroid?.startNative3dsJob) return Promise.reject(/* @__PURE__ */ new Error("Native Android 3DS engine unavailable"));
-	if (params.signal?.aborted) {
+function runNativeJob(prefix, signal, onProgress, launch, mapResult) {
+	if (signal?.aborted) {
 		const err = /* @__PURE__ */ new Error("Cancelled");
 		err.name = "AbortError";
 		return Promise.reject(err);
 	}
 	ensureGlobalHooks();
-	const jobId = makeJobId("3ds");
+	const jobId = makeJobId(prefix);
 	return new Promise((resolve, reject) => {
 		const onAbort = () => {
 			window.FinalRomAndroid?.cancelNativeJob?.(jobId);
 		};
-		params.signal?.addEventListener("abort", onAbort, { once: true });
+		signal?.addEventListener("abort", onAbort, { once: true });
 		pendingJobs.set(jobId, {
-			onProgress: params.onProgress,
+			onProgress,
 			resolve: (res) => {
-				params.signal?.removeEventListener("abort", onAbort);
-				resolve(res);
+				signal?.removeEventListener("abort", onAbort);
+				resolve(mapResult(res));
 			},
 			reject: (err) => {
-				params.signal?.removeEventListener("abort", onAbort);
+				signal?.removeEventListener("abort", onAbort);
 				reject(err);
 			}
 		});
-		window.FinalRomAndroid.startNative3dsJob(jobId, params.action, params.uri, params.outputName, params.keysText || "", params.trim);
+		launch(jobId);
 	});
+}
+function runNative3dsJob(params) {
+	if (!isNativeAndroid() || !window.FinalRomAndroid?.startNative3dsJob) return Promise.reject(/* @__PURE__ */ new Error("Native Android 3DS engine unavailable"));
+	return runNativeJob("3ds", params.signal, params.onProgress, (jobId) => {
+		window.FinalRomAndroid.startNative3dsJob(jobId, params.action, params.uri, params.outputName, params.keysText || "", params.trim);
+	}, (res) => ({
+		alreadyDecrypted: res.alreadyDecrypted,
+		savedPath: res.savedPath,
+		outputName: res.outputName
+	}));
 }
 function runNativeChdJob(params) {
 	if (!isNativeAndroid() || !window.FinalRomAndroid?.startNativeChdJob) return Promise.reject(/* @__PURE__ */ new Error("Native Android CHD engine unavailable"));
-	if (params.signal?.aborted) {
-		const err = /* @__PURE__ */ new Error("Cancelled");
-		err.name = "AbortError";
-		return Promise.reject(err);
-	}
-	ensureGlobalHooks();
-	const jobId = makeJobId("chd");
-	return new Promise((resolve, reject) => {
-		const onAbort = () => {
-			window.FinalRomAndroid?.cancelNativeJob?.(jobId);
-		};
-		params.signal?.addEventListener("abort", onAbort, { once: true });
-		pendingJobs.set(jobId, {
-			onProgress: params.onProgress,
-			resolve: (res) => {
-				params.signal?.removeEventListener("abort", onAbort);
-				resolve({
-					savedPath: res.savedPath,
-					outputName: res.outputName
-				});
-			},
-			reject: (err) => {
-				params.signal?.removeEventListener("abort", onAbort);
-				reject(err);
-			}
-		});
+	return runNativeJob("chd", params.signal, params.onProgress, (jobId) => {
 		window.FinalRomAndroid.startNativeChdJob(jobId, params.action, params.uri, params.outputName, params.isDvd);
-	});
+	}, (res) => ({
+		savedPath: res.savedPath,
+		outputName: res.outputName
+	}));
+}
+function runNativePatchJob(params) {
+	if (!isNativeAndroid() || !window.FinalRomAndroid?.startNativePatchJob) return Promise.reject(/* @__PURE__ */ new Error("Native Android Patcher engine unavailable"));
+	return runNativeJob("patch", params.signal, params.onProgress, (jobId) => {
+		window.FinalRomAndroid.startNativePatchJob(jobId, params.romUri, params.patchUri, params.patchName, params.outputName, params.ignoreChecksum);
+	}, (res) => ({
+		savedPath: res.savedPath,
+		outputName: res.outputName || params.outputName,
+		format: res.extra.format || "",
+		checks: Array.isArray(res.extra.checks) ? res.extra.checks : []
+	}));
+}
+function runNativeXboxJob(params) {
+	if (!isNativeAndroid() || !window.FinalRomAndroid?.startNativeXboxJob) return Promise.reject(/* @__PURE__ */ new Error("Native Android Xbox engine unavailable"));
+	return runNativeJob("xbox", params.signal, params.onProgress, (jobId) => {
+		window.FinalRomAndroid.startNativeXboxJob(jobId, params.action, params.uri, params.name);
+	}, (res) => ({
+		savedPath: res.savedPath,
+		outputName: res.outputName
+	}));
+}
+function runNativeSwitchJob(params) {
+	if (!isNativeAndroid() || !window.FinalRomAndroid?.startNativeSwitchJob) return Promise.reject(/* @__PURE__ */ new Error("Native Android Switch engine unavailable"));
+	return runNativeJob("switch", params.signal, params.onProgress, (jobId) => {
+		window.FinalRomAndroid.startNativeSwitchJob(jobId, params.action, JSON.stringify(params.uris), JSON.stringify(params.names), params.outputName, params.keysText || "");
+	}, (res) => ({
+		savedPath: res.savedPath,
+		outputName: res.outputName || params.outputName,
+		entryCount: res.extra.entryCount,
+		memberCount: res.extra.memberCount,
+		appliedUpdate: res.extra.appliedUpdate
+	}));
 }
 // src/utils/format.ts
 function formatBytes(bytes, locale = "en") {
@@ -13580,7 +13672,7 @@ var AppProvider = ({ children }) => {
 			showSaved
 		},
 		children: [children, /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-			className: "pointer-events-none fixed bottom-24 left-0 right-0 z-50 flex flex-col items-center gap-2 px-4 sm:bottom-6",
+			className: "safe-snackbar-container pointer-events-none fixed left-0 right-0 z-50 flex flex-col items-center gap-2 px-4",
 			children: snacks.map((s) => {
 				const style = s.kind === "error" || s.kind === "warning" ? {
 					background: s.kind === "error" ? "color-mix(in srgb, var(--md-error) 88%, rgba(16,18,28,0.6))" : "color-mix(in srgb, var(--md-warning) 90%, rgba(16,18,28,0.4))",
@@ -17716,65 +17808,158 @@ async function applyRomPatch(romFile, patchFile, ignoreChecksum = false) {
 }
 // src/tabs/PatcherTab.tsx
 var PatcherTab = () => {
-	const { settings, t, showError, showSaved } = useApp();
-	const [romFile, setRomFile] = (0, import_react.useState)(null);
-	const [patchFile, setPatchFile] = (0, import_react.useState)(null);
+	const { settings, locale, t, showError, showSaved } = useApp();
+	const [nativeAndroid] = (0, import_react.useState)(() => isNativeAndroid());
+	const [romSource, setRomSource] = (0, import_react.useState)(null);
+	const [patchSource, setPatchSource] = (0, import_react.useState)(null);
 	const [compatibility, setCompatibility] = (0, import_react.useState)("unverifiable");
 	const [checkingCompat, setCheckingCompat] = (0, import_react.useState)(false);
 	const [running, setRunning] = (0, import_react.useState)(false);
+	const [progress, setProgress] = (0, import_react.useState)({
+		fraction: 0,
+		message: ""
+	});
 	const [result, setResult] = (0, import_react.useState)(null);
 	const romInputRef = (0, import_react.useRef)(null);
 	const patchInputRef = (0, import_react.useRef)(null);
+	const abortRef = (0, import_react.useRef)(null);
 	(0, import_react.useEffect)(() => {
 		let active = true;
-		if (!romFile || !patchFile) {
+		if (!romSource || !patchSource) {
 			setCompatibility("unverifiable");
 			setCheckingCompat(false);
 			return;
 		}
 		setCheckingCompat(true);
-		verifyPatchCompatibility(patchFile, romFile).then((res) => {
+		if (romSource.kind === "native" && patchSource.kind === "native") {
+			const res = verifyNativePatch(patchSource.uri, patchSource.name, romSource.uri);
 			if (active) {
 				setCompatibility(res);
 				setCheckingCompat(false);
 			}
-		});
+			return;
+		}
+		if (romSource.kind === "web" && patchSource.kind === "web") {
+			verifyPatchCompatibility(patchSource.file, romSource.file).then((res) => {
+				if (active) {
+					setCompatibility(res);
+					setCheckingCompat(false);
+				}
+			});
+			return () => {
+				active = false;
+			};
+		}
+		setCompatibility("unverifiable");
+		setCheckingCompat(false);
 		return () => {
 			active = false;
 		};
-	}, [romFile, patchFile]);
+	}, [romSource, patchSource]);
+	const toWebSource = (file) => ({
+		kind: "web",
+		name: file.name,
+		size: file.size,
+		file
+	});
 	const assignDropped = (files) => {
-		for (const f of files) if (isSupportedPatch(f.name)) setPatchFile(f);
-		else setRomFile(f);
+		for (const f of files) if (isSupportedPatch(f.name)) setPatchSource(toWebSource(f));
+		else setRomSource(toWebSource(f));
+		setResult(null);
+	};
+	const handleBrowseRom = async () => {
+		if (!nativeAndroid) {
+			romInputRef.current?.click();
+			return;
+		}
+		const picked = await pickNativeFiles(false);
+		if (picked.length === 0) return;
+		const f = picked[0];
+		setRomSource({
+			kind: "native",
+			name: f.name,
+			size: f.size,
+			uri: f.uri
+		});
+		setResult(null);
+	};
+	const handleBrowsePatch = async () => {
+		if (!nativeAndroid) {
+			patchInputRef.current?.click();
+			return;
+		}
+		const picked = await pickNativeFiles(false);
+		if (picked.length === 0) return;
+		const f = picked[0];
+		setPatchSource({
+			kind: "native",
+			name: f.name,
+			size: f.size,
+			uri: f.uri
+		});
 		setResult(null);
 	};
 	const handleApplyPatch = async () => {
-		if (!romFile || !patchFile || !isSupportedPatch(patchFile.name)) return;
+		if (!romSource || !patchSource || !isSupportedPatch(patchSource.name)) return;
+		const ctrl = new AbortController();
+		abortRef.current = ctrl;
 		setRunning(true);
+		setProgress({
+			fraction: 0,
+			message: t("statusPatching")
+		});
 		setResult(null);
 		const start = performance.now();
+		const ext = getExtension(romSource.name);
+		const stem = getStem(romSource.name);
+		const filename = ext ? `${stem}_patched.${ext}` : `${stem}_patched`;
 		try {
-			const report = await applyRomPatch(romFile, patchFile, settings.ignoreChecksum);
-			const durationSec = ((performance.now() - start) / 1e3).toFixed(2);
-			const ext = getExtension(romFile.name);
-			const stem = getStem(romFile.name);
-			const filename = ext ? `${stem}_patched.${ext}` : `${stem}_patched`;
-			const blob = new Blob([report.output.buffer], { type: "application/octet-stream" });
-			const saved = await downloadBlobAsync(blob, filename);
-			setResult({
-				report,
-				blob,
-				filename,
-				durationSec
-			});
-			showSaved(saved.savedPath || filename, blob, `${durationSec}s`);
+			if (romSource.kind === "native" && patchSource.kind === "native") {
+				const res = await runNativePatchJob({
+					romUri: romSource.uri,
+					patchUri: patchSource.uri,
+					patchName: patchSource.name,
+					outputName: filename,
+					ignoreChecksum: settings.ignoreChecksum,
+					signal: ctrl.signal,
+					onProgress: (fraction, message) => setProgress({
+						fraction,
+						message
+					})
+				});
+				const durationSec = ((performance.now() - start) / 1e3).toFixed(2);
+				const uiRes = {
+					format: res.format || getPatchFormatName(patchSource.name) || "",
+					checks: res.checks,
+					filename: res.outputName || filename,
+					savedPath: res.savedPath,
+					durationSec
+				};
+				setResult(uiRes);
+				showSaved(res.savedPath || uiRes.filename, void 0, `${durationSec}s`);
+			} else if (romSource.kind === "web" && patchSource.kind === "web") {
+				const report = await applyRomPatch(romSource.file, patchSource.file, settings.ignoreChecksum);
+				const durationSec = ((performance.now() - start) / 1e3).toFixed(2);
+				const blob = new Blob([report.output.buffer], { type: "application/octet-stream" });
+				const saved = await downloadBlobAsync(blob, filename);
+				setResult({
+					format: report.format,
+					checks: report.checks,
+					blob,
+					filename,
+					savedPath: saved.savedPath,
+					durationSec
+				});
+				showSaved(saved.savedPath || filename, blob, `${durationSec}s`);
+			}
 		} catch (err) {
-			showError(err instanceof Error ? err.message : String(err));
+			if (err.name !== "AbortError") showError(err instanceof Error ? err.message : String(err));
 		} finally {
 			setRunning(false);
+			abortRef.current = null;
 		}
 	};
-	const patchFormat = patchFile ? getPatchFormatName(patchFile.name) : null;
+	const patchFormat = patchSource ? getPatchFormatName(patchSource.name) : null;
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 		className: "flex h-full flex-col justify-between gap-4 p-4",
 		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -17785,7 +17970,7 @@ var PatcherTab = () => {
 					compact: true,
 					onFilesDropped: (files) => {
 						if (files.length === 1) {
-							setRomFile(files[0]);
+							setRomSource(toWebSource(files[0]));
 							setResult(null);
 						} else assignDropped(files);
 					},
@@ -17798,7 +17983,12 @@ var PatcherTab = () => {
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 								className: "max-w-full truncate text-base font-medium",
-								children: romFile ? romFile.name : t("errNoFileSelected")
+								children: romSource ? romSource.name : t("errNoFileSelected")
+							}),
+							romSource && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "text-xs tabular-nums",
+								style: { color: "var(--md-on-surface-variant)" },
+								children: formatBytes(romSource.size, locale)
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
 								ref: romInputRef,
@@ -17807,7 +17997,7 @@ var PatcherTab = () => {
 								onChange: (e) => {
 									const f = e.target.files?.[0];
 									if (f) {
-										setRomFile(f);
+										setRomSource(toWebSource(f));
 										setResult(null);
 									}
 									e.target.value = "";
@@ -17816,7 +18006,7 @@ var PatcherTab = () => {
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 								type: "button",
 								disabled: running,
-								onClick: () => romInputRef.current?.click(),
+								onClick: () => void handleBrowseRom(),
 								className: "m3-filled-btn mt-1",
 								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FolderOpen, { className: "h-4 w-4" }), t("btnBrowseRom")]
 							})
@@ -17828,7 +18018,7 @@ var PatcherTab = () => {
 					compact: true,
 					onFilesDropped: (files) => {
 						if (files.length === 1) {
-							setPatchFile(files[0]);
+							setPatchSource(toWebSource(files[0]));
 							setResult(null);
 						} else assignDropped(files);
 					},
@@ -17843,8 +18033,8 @@ var PatcherTab = () => {
 								className: "flex max-w-full flex-wrap items-center justify-center gap-2",
 								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 									className: "max-w-full truncate text-base font-medium",
-									children: patchFile ? patchFile.name : t("errNoPatchSelected")
-								}), patchFile && (patchFormat ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									children: patchSource ? patchSource.name : t("errNoPatchSelected")
+								}), patchSource && (patchFormat ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
 									className: "font-mono-plex text-xs font-semibold",
 									style: { color: "var(--md-primary)" },
 									children: ["· ", patchFormat]
@@ -17862,7 +18052,7 @@ var PatcherTab = () => {
 								onChange: (e) => {
 									const f = e.target.files?.[0];
 									if (f) {
-										setPatchFile(f);
+										setPatchSource(toWebSource(f));
 										setResult(null);
 									}
 									e.target.value = "";
@@ -17871,14 +18061,14 @@ var PatcherTab = () => {
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 								type: "button",
 								disabled: running,
-								onClick: () => patchInputRef.current?.click(),
+								onClick: () => void handleBrowsePatch(),
 								className: "m3-filled-btn mt-1",
 								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FileCodeCorner, { className: "h-4 w-4" }), t("btnBrowsePatch")]
 							})
 						]
 					})
 				}),
-				romFile && patchFile && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { children: checkingCompat ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				romSource && patchSource && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { children: checkingCompat ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "flex items-center justify-center gap-2 py-2 text-sm",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 						className: "h-4 w-4 animate-spin rounded-full border-2 border-t-transparent",
@@ -17916,64 +18106,84 @@ var PatcherTab = () => {
 					className: "space-y-2",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 						className: "m3-progress-track",
-						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "m3-progress-indeterminate" })
+						children: nativeAndroid ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "m3-progress-bar",
+							style: { width: `${Math.round(progress.fraction * 100)}%` }
+						}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "m3-progress-indeterminate" })
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-						className: "text-center text-sm",
+						className: "text-center text-sm tabular-nums",
 						style: { color: "var(--md-on-surface-variant)" },
-						children: t("statusPatching")
+						children: progress.message || t("statusPatching")
 					})]
 				}),
 				!running && result && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "space-y-3",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-						className: "text-center text-sm font-medium tabular-nums",
-						style: { color: "var(--md-success)" },
-						children: t("doneInSeconds", { seconds: result.durationSec })
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "glass-card glass-refract-rim p-4 space-y-2",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "flex items-center justify-between",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-								className: "text-sm font-semibold",
-								children: t("patchReportFormat", { format: result.report.format })
-							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-								type: "button",
-								onClick: () => void downloadBlobAsync(result.blob, result.filename),
-								className: "m3-outlined-btn !min-h-[38px] !py-1 !px-3 text-xs",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "h-3.5 w-3.5" }), t("btnDownload")]
-							})]
-						}), result.report.checks.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-							className: "text-xs",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-center text-sm font-medium tabular-nums",
+							style: { color: "var(--md-success)" },
+							children: t("doneInSeconds", { seconds: result.durationSec })
+						}),
+						result.savedPath && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-center text-xs",
 							style: { color: "var(--md-on-surface-variant)" },
-							children: t("patchReportNoChecksums")
-						}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-							className: "space-y-1.5 pt-1",
-							children: result.report.checks.map((chk) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "flex items-center justify-between text-xs",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "flex items-center gap-2",
-									children: [chk.outcome === "passed" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, {
-										className: "h-4 w-4",
-										style: { color: "var(--md-success)" }
-									}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleMinus, {
-										className: "h-4 w-4",
-										style: { color: "var(--md-on-surface-variant)" }
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: chk.label })]
-								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									style: { color: chk.outcome === "passed" ? "var(--md-success)" : "var(--md-on-surface-variant)" },
-									children: chk.outcome === "passed" ? t("checkOutcomePassed") : t("checkOutcomeSkipped")
+							children: t("chdSavedNative", { path: result.savedPath })
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "glass-card glass-refract-rim p-4 space-y-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center justify-between",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "text-sm font-semibold",
+									children: t("patchReportFormat", { format: result.format })
+								}), result.blob && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+									type: "button",
+									onClick: () => void downloadBlobAsync(result.blob, result.filename),
+									className: "m3-outlined-btn !min-h-[38px] !py-1 !px-3 text-xs",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "h-3.5 w-3.5" }), t("btnDownload")]
 								})]
-							}, chk.label))
-						})]
-					})]
+							}), result.checks.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "text-xs",
+								style: { color: "var(--md-on-surface-variant)" },
+								children: t("patchReportNoChecksums")
+							}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "space-y-1.5 pt-1",
+								children: result.checks.map((chk) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center justify-between text-xs",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										className: "flex items-center gap-2",
+										children: [chk.outcome === "passed" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, {
+											className: "h-4 w-4",
+											style: { color: "var(--md-success)" }
+										}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleMinus, {
+											className: "h-4 w-4",
+											style: { color: "var(--md-on-surface-variant)" }
+										}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: chk.label })]
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										style: { color: chk.outcome === "passed" ? "var(--md-success)" : "var(--md-on-surface-variant)" },
+										children: chk.outcome === "passed" ? t("checkOutcomePassed") : t("checkOutcomeSkipped")
+									})]
+								}, chk.label))
+							})]
+						})
+					]
 				})
 			]
 		}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 			className: "flex justify-center pb-2",
-			children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+			children: running ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 				type: "button",
-				disabled: running || !romFile || !patchFile || !patchFormat,
-				onClick: handleApplyPatch,
+				onClick: () => abortRef.current?.abort(),
+				className: "m3-filled-btn",
+				style: {
+					background: "var(--md-error)",
+					color: "var(--md-on-error)"
+				},
+				children: t("btnCancel")
+			}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+				type: "button",
+				disabled: !romSource || !patchSource || !patchFormat,
+				onClick: () => void handleApplyPatch(),
 				className: "m3-filled-btn",
 				children: t("btnPatch")
 			})
@@ -19864,7 +20074,7 @@ var ChdTab = () => {
 							} : x));
 						}
 					});
-					savedPath = res.savedPath || `Downloads/FinalROM/${res.outputName || outName}`;
+					savedPath = res.savedPath || res.outputName || outName;
 					resultName = res.outputName || outName;
 				} else {
 					const threads = effective.chdNumProcessors;
@@ -20343,6 +20553,7 @@ var SwitchContentsDialog = ({ open, filename, entries, onClose }) => {
 // src/tabs/XboxTab.tsx
 var XboxTab = () => {
 	const { locale, t, showError, showInfo, showSaved } = useApp();
+	const [nativeAndroid] = (0, import_react.useState)(() => isNativeAndroid());
 	const [mode, setMode] = (0, import_react.useState)("unpack");
 	const [images, setImages] = (0, import_react.useState)([]);
 	const [folders, setFolders] = (0, import_react.useState)([]);
@@ -20353,7 +20564,7 @@ var XboxTab = () => {
 	const folderInputRef = (0, import_react.useRef)(null);
 	const abortRef = (0, import_react.useRef)(null);
 	const isPack = mode === "pack";
-	const addImages = (files) => {
+	const addWebImages = (files) => {
 		const valid = files.filter((f) => {
 			const ext = getExtension$1(f.name);
 			return ext === "iso" || ext === "xiso";
@@ -20364,18 +20575,29 @@ var XboxTab = () => {
 		}
 		const added = [];
 		setImages((prev) => {
-			const seen = new Set(prev.map((q) => `${q.file.name}:${q.file.size}`));
+			const seen = new Set(prev.map((q) => `${q.source.name}:${q.source.size}`));
+			const next = [...prev];
 			for (const f of valid) {
 				const key = `${f.name}:${f.size}`;
 				if (!seen.has(key)) {
 					seen.add(key);
+					const id = `${key}-${Math.random().toString(36).slice(2)}`;
 					added.push({
-						id: `${key}-${Math.random().toString(36).slice(2)}`,
+						id,
 						file: f
+					});
+					next.push({
+						id,
+						source: {
+							kind: "web",
+							name: f.name,
+							size: f.size,
+							file: f
+						}
 					});
 				}
 			}
-			return [...prev, ...added];
+			return next;
 		});
 		for (const item of added) listXdvdfs(item.file).then((listing) => {
 			setImages((prev) => prev.map((q) => q.id === item.id ? {
@@ -20389,6 +20611,48 @@ var XboxTab = () => {
 			} : q));
 		});
 	};
+	const handleNativeBrowseImages = async () => {
+		const picked = await pickNativeFiles(true);
+		if (picked.length === 0) return;
+		const valid = picked.filter((f) => {
+			const ext = getExtension$1(f.name);
+			return ext === "iso" || ext === "xiso";
+		});
+		if (valid.length === 0) {
+			showError(t("errInvalidFileType"));
+			return;
+		}
+		const newItems = [];
+		setImages((prev) => {
+			const seen = new Set(prev.map((q) => `${q.source.name}:${q.source.size}`));
+			for (const f of valid) {
+				const key = `${f.name}:${f.size}`;
+				if (!seen.has(key)) {
+					seen.add(key);
+					const insp = inspectNativeXbox(f.uri);
+					const listing = insp.info && insp.entries ? {
+						info: insp.info,
+						entries: insp.entries.map((e) => ({
+							...e,
+							dataOffset: 0
+						}))
+					} : void 0;
+					newItems.push({
+						id: `${key}-${Math.random().toString(36).slice(2)}`,
+						source: {
+							kind: "native",
+							name: f.name,
+							size: f.size,
+							uri: f.uri
+						},
+						listing,
+						error: insp.error ? t("xboxNotXboxImage") : void 0
+					});
+				}
+			}
+			return [...prev, ...newItems];
+		});
+	};
 	const handleFolderDropped = (dropped) => {
 		if (!dropped.name || dropped.files.length === 0) {
 			showError(t("xboxNeedFolder"));
@@ -20399,6 +20663,7 @@ var XboxTab = () => {
 			id: `${dropped.name}-${Math.random().toString(36).slice(2)}`,
 			name: dropped.name,
 			files: dropped.files,
+			fileCount: dropped.files.length,
 			totalBytes
 		}]);
 	};
@@ -20411,7 +20676,19 @@ var XboxTab = () => {
 			id: `${folderName}-${Math.random().toString(36).slice(2)}`,
 			name: folderName,
 			files,
+			fileCount: files.length,
 			totalBytes
+		}]);
+	};
+	const handleNativeBrowseFolder = async () => {
+		const folder = await pickNativeFolder();
+		if (!folder) return;
+		setFolders((prev) => [...prev, {
+			id: `${folder.uri}-${Date.now()}`,
+			name: folder.name,
+			fileCount: folder.fileCount,
+			totalBytes: folder.totalBytes,
+			nativeUri: folder.uri
 		}]);
 	};
 	const runAction = async () => {
@@ -20420,7 +20697,7 @@ var XboxTab = () => {
 		if (!isPack) {
 			const invalid = images.find((i) => !i.listing);
 			if (invalid) {
-				showError(t("xboxInvalidSelection", { name: invalid.file.name }));
+				showError(t("xboxInvalidSelection", { name: invalid.source.name }));
 				return;
 			}
 		}
@@ -20436,7 +20713,7 @@ var XboxTab = () => {
 		let lastOutName = "";
 		for (let i = 0; i < total; i++) {
 			if (ctrl.signal.aborted) break;
-			const updateEta = (fraction) => {
+			const updateEta = (fraction, message) => {
 				const overall = (i + fraction) / total;
 				const elapsedMs = Date.now() - runStart;
 				let eta = null;
@@ -20448,6 +20725,7 @@ var XboxTab = () => {
 					index: i + 1,
 					total,
 					fraction,
+					message,
 					eta
 				});
 			};
@@ -20455,20 +20733,44 @@ var XboxTab = () => {
 			try {
 				if (mode === "unpack") {
 					const item = images[i];
-					const { zipBlob } = await extractXdvdfsToZip(item.file, updateEta, ctrl.signal);
-					const outName = `${getStem(item.file.name)}.zip`;
-					const saved = await downloadBlobAsync(zipBlob, outName);
-					lastBlob = zipBlob;
-					lastOutName = saved.savedPath || outName;
-					ok++;
+					if (item.source.kind === "native") {
+						const res = await runNativeXboxJob({
+							action: "unpack",
+							uri: item.source.uri,
+							name: item.source.name,
+							signal: ctrl.signal,
+							onProgress: (frac, msg) => updateEta(frac, msg)
+						});
+						lastOutName = res.savedPath || res.outputName;
+						ok++;
+					} else {
+						const { zipBlob } = await extractXdvdfsToZip(item.source.file, updateEta, ctrl.signal);
+						const outName = `${getStem(item.source.name)}.zip`;
+						const saved = await downloadBlobAsync(zipBlob, outName);
+						lastBlob = zipBlob;
+						lastOutName = saved.savedPath || outName;
+						ok++;
+					}
 				} else {
 					const folder = folders[i];
-					const blob = await packFolderToXiso(folder.files, updateEta, ctrl.signal);
-					const outName = `${folder.name}.iso`;
-					const saved = await downloadBlobAsync(blob, outName);
-					lastBlob = blob;
-					lastOutName = saved.savedPath || outName;
-					ok++;
+					if (folder.nativeUri) {
+						const res = await runNativeXboxJob({
+							action: "pack",
+							uri: folder.nativeUri,
+							name: folder.name,
+							signal: ctrl.signal,
+							onProgress: (frac, msg) => updateEta(frac, msg)
+						});
+						lastOutName = res.savedPath || res.outputName;
+						ok++;
+					} else if (folder.files) {
+						const blob = await packFolderToXiso(folder.files, updateEta, ctrl.signal);
+						const outName = `${folder.name}.iso`;
+						const saved = await downloadBlobAsync(blob, outName);
+						lastBlob = blob;
+						lastOutName = saved.savedPath || outName;
+						ok++;
+					}
 				}
 			} catch (err) {
 				if (err.name === "AbortError") break;
@@ -20487,7 +20789,7 @@ var XboxTab = () => {
 		})}${firstErr ? `: ${firstErr}` : ""}`);
 		if (ok > 0) {
 			const timeStr = formatDuration(totalMs);
-			if (total === 1 && lastBlob) showSaved(lastOutName, lastBlob, timeStr);
+			if (total === 1 && lastOutName) showSaved(lastOutName, lastBlob, timeStr);
 			else showInfo(`${t("queueDoneSummary", {
 				ok,
 				total
@@ -20496,7 +20798,7 @@ var XboxTab = () => {
 	};
 	const subtitleForImage = (item) => {
 		if (item.error) return item.error;
-		if (!item.listing) return formatBytes(item.file.size, locale);
+		if (!item.listing) return formatBytes(item.source.size, locale);
 		const info = item.listing.info;
 		return [
 			info.hasVideoPartition ? t("xboxKindDump") : "XISO",
@@ -20509,7 +20811,7 @@ var XboxTab = () => {
 	};
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(DragDropZone, {
 		hintText: isPack ? t("xboxHintFolder") : t("xboxHintImages"),
-		onFilesDropped: isPack ? void 0 : addImages,
+		onFilesDropped: isPack ? void 0 : addWebImages,
 		onFolderDropped: isPack ? handleFolderDropped : void 0,
 		className: "flex h-full flex-col",
 		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -20546,7 +20848,7 @@ var XboxTab = () => {
 							accept: ".iso,.xiso",
 							className: "hidden",
 							onChange: (e) => {
-								if (e.target.files) addImages(Array.from(e.target.files));
+								if (e.target.files) addWebImages(Array.from(e.target.files));
 								e.target.value = "";
 							}
 						}),
@@ -20564,7 +20866,13 @@ var XboxTab = () => {
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 							type: "button",
 							disabled: running,
-							onClick: () => isPack ? folderInputRef.current?.click() : fileInputRef.current?.click(),
+							onClick: () => {
+								if (isPack) {
+									if (nativeAndroid) handleNativeBrowseFolder();
+									else folderInputRef.current?.click();
+								} else if (nativeAndroid) handleNativeBrowseImages();
+								else fileInputRef.current?.click();
+							},
 							className: "m3-filled-btn",
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Plus, { className: "h-4 w-4" }), isPack ? t("xboxAddFolder") : t("btnBrowse")]
 						}),
@@ -20602,7 +20910,7 @@ var XboxTab = () => {
 										className: "text-xs tabular-nums",
 										style: { color: "var(--md-on-surface-variant)" },
 										children: t("xboxFilesSummary", {
-											files: folder.files.length,
+											files: folder.fileCount,
 											size: formatBytes(folder.totalBytes, locale)
 										})
 									})]
@@ -20626,7 +20934,7 @@ var XboxTab = () => {
 									className: "min-w-0",
 									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 										className: "truncate text-sm font-medium",
-										children: item.file.name
+										children: item.source.name
 									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 										className: "text-xs tabular-nums",
 										style: { color: item.error ? "var(--md-error)" : "var(--md-on-surface-variant)" },
@@ -20638,7 +20946,7 @@ var XboxTab = () => {
 								children: [item.listing && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 									type: "button",
 									onClick: () => setContentsModal({
-										filename: item.file.name,
+										filename: item.source.name,
 										listing: item.listing
 									}),
 									className: "glass-press flex min-h-[38px] min-w-[38px] items-center justify-center rounded-full opacity-80 hover:bg-white/10 hover:opacity-100 cursor-pointer",
@@ -20669,16 +20977,10 @@ var XboxTab = () => {
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
 							className: "text-center text-sm tabular-nums",
 							style: { color: "var(--md-on-surface-variant)" },
-							children: [
-								progress.total > 1 ? `${t("queueFileProgress", {
-									current: progress.index,
-									total: progress.total
-								})} · ` : "",
-								mode === "unpack" ? t("xboxStatusUnpacking") : t("xboxStatusPacking"),
-								" ",
-								Math.round(progress.fraction * 100),
-								"%"
-							]
+							children: [progress.total > 1 ? `${t("queueFileProgress", {
+								current: progress.index,
+								total: progress.total
+							})} · ` : "", progress.message || `${mode === "unpack" ? t("xboxStatusUnpacking") : t("xboxStatusPacking")} ${Math.round(progress.fraction * 100)}%`]
 						}),
 						progress.eta && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 							className: "text-center text-xs tabular-nums",
@@ -20704,7 +21006,7 @@ var XboxTab = () => {
 					}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 						type: "button",
 						disabled: isPack ? folders.length === 0 : images.length === 0,
-						onClick: runAction,
+						onClick: () => void runAction(),
 						className: "m3-filled-btn",
 						children: mode === "unpack" ? t("xboxBtnUnpack") : t("xboxBtnPack")
 					})
@@ -22739,6 +23041,7 @@ var STORAGE_SWITCH_KEYS_TEXT = "finalrom_switch_keys_text_v1";
 var STORAGE_SWITCH_KEYS_NAME = "finalrom_switch_keys_name_v1";
 var SwitchTab = () => {
 	const { locale, t, showError, showInfo, showSaved } = useApp();
+	const [nativeAndroid] = (0, import_react.useState)(() => isNativeAndroid());
 	const [action, setAction] = (0, import_react.useState)("merge");
 	const [mergeFiles, setMergeFiles] = (0, import_react.useState)([]);
 	const [toFolderFiles, setToFolderFiles] = (0, import_react.useState)([]);
@@ -22790,7 +23093,7 @@ var SwitchTab = () => {
 			case "fromFolder": return [];
 		}
 	};
-	const addFiles = (files) => {
+	const addWebFiles = (files) => {
 		if (action === "fromFolder") return;
 		const allowed = allowedExtsFor(action);
 		const valid = files.filter((f) => allowed.includes(getExtension$1(f.name)));
@@ -22800,18 +23103,29 @@ var SwitchTab = () => {
 		}
 		const added = [];
 		setCurrentList((prev) => {
-			const seen = new Set(prev.map((q) => `${q.file.name}:${q.file.size}`));
+			const seen = new Set(prev.map((q) => `${q.source.name}:${q.source.size}`));
+			const next = [...prev];
 			for (const f of valid) {
 				const key = `${f.name}:${f.size}`;
 				if (!seen.has(key)) {
 					seen.add(key);
+					const id = `${key}-${Math.random().toString(36).slice(2)}`;
 					added.push({
-						id: `${key}-${Math.random().toString(36).slice(2)}`,
+						id,
 						file: f
+					});
+					next.push({
+						id,
+						source: {
+							kind: "web",
+							name: f.name,
+							size: f.size,
+							file: f
+						}
 					});
 				}
 			}
-			return [...prev, ...added];
+			return next;
 		});
 		for (const item of added) {
 			const ext = getExtension$1(item.file.name);
@@ -22828,6 +23142,40 @@ var SwitchTab = () => {
 			});
 		}
 	};
+	const handleNativeBrowseFiles = async () => {
+		if (action === "fromFolder") return;
+		const picked = await pickNativeFiles(true);
+		if (picked.length === 0) return;
+		const allowed = allowedExtsFor(action);
+		const valid = picked.filter((f) => allowed.includes(getExtension$1(f.name)));
+		if (valid.length === 0) {
+			showError(t("errInvalidFileType"));
+			return;
+		}
+		const added = [];
+		setCurrentList((prev) => {
+			const seen = new Set(prev.map((q) => `${q.source.name}:${q.source.size}`));
+			for (const f of valid) {
+				const key = `${f.name}:${f.size}`;
+				if (!seen.has(key)) {
+					seen.add(key);
+					const insp = inspectNativeSwitch(f.uri, f.name);
+					added.push({
+						id: `${key}-${Math.random().toString(36).slice(2)}`,
+						source: {
+							kind: "native",
+							name: f.name,
+							size: f.size,
+							uri: f.uri
+						},
+						entries: insp.entries,
+						error: insp.error
+					});
+				}
+			}
+			return [...prev, ...added];
+		});
+	};
 	const handleFolderDropped = (dropped) => {
 		if (!dropped.name || dropped.files.length === 0) {
 			showError(t("xboxNeedFolder"));
@@ -22838,6 +23186,7 @@ var SwitchTab = () => {
 			id: `${dropped.name}-${Math.random().toString(36).slice(2)}`,
 			name: dropped.name,
 			files: dropped.files,
+			fileCount: dropped.files.length,
 			totalBytes
 		}]);
 	};
@@ -22850,19 +23199,49 @@ var SwitchTab = () => {
 			id: `${folderName}-${Math.random().toString(36).slice(2)}`,
 			name: folderName,
 			files,
+			fileCount: files.length,
 			totalBytes
 		}]);
+	};
+	const handleNativeBrowseFolder = async () => {
+		const folder = await pickNativeFolder();
+		if (!folder) return;
+		setFromFolderQueue((prev) => [...prev, {
+			id: `${folder.uri}-${Date.now()}`,
+			name: folder.name,
+			fileCount: folder.fileCount,
+			totalBytes: folder.totalBytes,
+			nativeUri: folder.uri
+		}]);
+	};
+	const applyKeysText = (name, text) => {
+		const info = validateProdKeys(text);
+		if (info.keyCount === 0) throw new Error("No valid keys found in prod.keys");
+		localStorage.setItem(STORAGE_SWITCH_KEYS_TEXT, text);
+		localStorage.setItem(STORAGE_SWITCH_KEYS_NAME, name);
+		setKeysText(text);
+		setKeysName(`${name} (${info.keyCount} keys)`);
+		setKeysValid(info.hasHeaderKey);
 	};
 	const handlePickKeys = async (file) => {
 		try {
 			const text = await file.text();
-			const info = validateProdKeys(text);
-			if (info.keyCount === 0) throw new Error("No valid keys found in prod.keys");
-			localStorage.setItem(STORAGE_SWITCH_KEYS_TEXT, text);
-			localStorage.setItem(STORAGE_SWITCH_KEYS_NAME, file.name);
-			setKeysText(text);
-			setKeysName(`${file.name} (${info.keyCount} keys)`);
-			setKeysValid(info.hasHeaderKey);
+			applyKeysText(file.name, text);
+		} catch (err) {
+			showError(err instanceof Error ? err.message : String(err));
+		}
+	};
+	const handleBrowseKeys = async () => {
+		if (!nativeAndroid) {
+			keysInputRef.current?.click();
+			return;
+		}
+		const picked = await pickNativeFiles(false);
+		if (picked.length === 0) return;
+		const f = picked[0];
+		try {
+			const text = readNativeTextFile(f.uri);
+			applyKeysText(f.name, text);
 		} catch (err) {
 			showError(err instanceof Error ? err.message : String(err));
 		}
@@ -22888,13 +23267,31 @@ var SwitchTab = () => {
 		});
 		const start = performance.now();
 		try {
-			const res = await mergeSwitchPackages(mergeFiles.map((m) => m.file), (message, fraction) => setProgress({
-				message,
-				fraction
-			}), ctrl.signal);
-			const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
-			const dur = ((performance.now() - start) / 1e3).toFixed(2);
-			showSaved(saved.savedPath || res.outputName, res.outputBlob, `${dur}s · ${res.memberCount} files`);
+			if (mergeFiles.every((m) => m.source.kind === "native")) {
+				const outputName = `${getStem(mergeFiles[0].source.name)}_merged.nsp`;
+				const res = await runNativeSwitchJob({
+					action: "merge",
+					uris: mergeFiles.map((m) => m.source.uri),
+					names: mergeFiles.map((m) => m.source.name),
+					outputName,
+					signal: ctrl.signal,
+					onProgress: (fraction, message) => setProgress({
+						message,
+						fraction
+					})
+				});
+				const dur = ((performance.now() - start) / 1e3).toFixed(2);
+				const count = res.memberCount ?? 0;
+				showSaved(res.savedPath || res.outputName, void 0, `${dur}s${count ? ` · ${count} files` : ""}`);
+			} else {
+				const res = await mergeSwitchPackages(mergeFiles.map((m) => m.source.file), (message, fraction) => setProgress({
+					message,
+					fraction
+				}), ctrl.signal);
+				const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
+				const dur = ((performance.now() - start) / 1e3).toFixed(2);
+				showSaved(saved.savedPath || res.outputName, res.outputBlob, `${dur}s · ${res.memberCount} files`);
+			}
 		} catch (err) {
 			if (err.name !== "AbortError") showError(err instanceof Error ? err.message : String(err));
 		} finally {
@@ -22917,13 +23314,31 @@ var SwitchTab = () => {
 		});
 		const start = performance.now();
 		try {
-			const res = await extractSwitchExeFsRomFsZip(toFolderFiles.map((q) => q.file), keysText, (msg, frac) => setProgress({
-				message: `${t("switchStatusUnpacking")} · ${msg}`,
-				fraction: frac
-			}), ctrl.signal);
-			const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
-			const dur = ((performance.now() - start) / 1e3).toFixed(2);
-			showSaved(saved.savedPath || res.outputName, res.outputBlob, `${dur}s · ${res.entryCount} files${res.appliedUpdate ? " · Update applied" : ""}`);
+			if (toFolderFiles.every((q) => q.source.kind === "native")) {
+				const first = toFolderFiles[0].source;
+				const res = await runNativeSwitchJob({
+					action: "toFolder",
+					uris: toFolderFiles.map((q) => q.source.uri),
+					names: toFolderFiles.map((q) => q.source.name),
+					outputName: `${getStem(first.name)}_folder`,
+					keysText,
+					signal: ctrl.signal,
+					onProgress: (fraction, message) => setProgress({
+						message,
+						fraction
+					})
+				});
+				const dur = ((performance.now() - start) / 1e3).toFixed(2);
+				showSaved(res.savedPath || res.outputName, void 0, `${dur}s${res.entryCount ? ` · ${res.entryCount} files` : ""}${res.appliedUpdate ? " · Update applied" : ""}`);
+			} else {
+				const res = await extractSwitchExeFsRomFsZip(toFolderFiles.map((q) => q.source.file), keysText, (msg, frac) => setProgress({
+					message: `${t("switchStatusUnpacking")} · ${msg}`,
+					fraction: frac
+				}), ctrl.signal);
+				const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
+				const dur = ((performance.now() - start) / 1e3).toFixed(2);
+				showSaved(saved.savedPath || res.outputName, res.outputBlob, `${dur}s · ${res.entryCount} files${res.appliedUpdate ? " · Update applied" : ""}`);
+			}
 		} catch (err) {
 			if (err.name !== "AbortError") showError(err instanceof Error ? err.message : String(err));
 		} finally {
@@ -22948,21 +23363,89 @@ var SwitchTab = () => {
 					message: `${t("switchStatusPacking")} (${i + 1}/${total})`,
 					fraction: i / total
 				});
-				const res = await packFolderToNsp(folder.files, folder.name, (msg, frac) => setProgress({
-					message: `${t("switchStatusPacking")} · ${msg}`,
-					fraction: (i + frac) / total
-				}), ctrl.signal, keysText ?? void 0);
-				const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
-				lastOut = {
-					blob: res.outputBlob,
-					name: saved.savedPath || res.outputName,
-					count: res.entryCount
-				};
+				if (folder.nativeUri) {
+					const res = await runNativeSwitchJob({
+						action: "fromFolder",
+						uris: [folder.nativeUri],
+						names: [folder.name],
+						outputName: `${folder.name}.nsp`,
+						keysText: keysText ?? "",
+						signal: ctrl.signal,
+						onProgress: (frac, msg) => setProgress({
+							message: msg || t("switchStatusPacking"),
+							fraction: (i + frac) / total
+						})
+					});
+					lastOut = {
+						name: res.savedPath || res.outputName,
+						count: res.entryCount
+					};
+					ok++;
+				} else if (folder.files) {
+					const res = await packFolderToNsp(folder.files, folder.name, (msg, frac) => setProgress({
+						message: `${t("switchStatusPacking")} · ${msg}`,
+						fraction: (i + frac) / total
+					}), ctrl.signal, keysText ?? void 0);
+					const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
+					lastOut = {
+						blob: res.outputBlob,
+						name: saved.savedPath || res.outputName,
+						count: res.entryCount
+					};
+					ok++;
+				}
+			}
+			if (!ctrl.signal.aborted && ok > 0) {
+				const dur = ((performance.now() - start) / 1e3).toFixed(2);
+				if (total === 1 && lastOut) showSaved(lastOut.name, lastOut.blob, `${dur}s${lastOut.count ? ` · ${lastOut.count} files` : ""}`);
+				else showInfo(`${t("queueDoneSummary", {
+					ok,
+					total
+				})} (${dur}s)`);
+			}
+		} catch (err) {
+			if (err.name !== "AbortError") showError(err instanceof Error ? err.message : String(err));
+		} finally {
+			setRunning(false);
+			abortRef.current = null;
+		}
+	};
+	const handleSplit = async () => {
+		if (splitFiles.length === 0) return;
+		if (!nativeAndroid || splitFiles[0].source.kind !== "native") {
+			showInfo(t("switchNativeRequired"));
+			return;
+		}
+		const ctrl = new AbortController();
+		abortRef.current = ctrl;
+		setRunning(true);
+		const total = splitFiles.length;
+		const start = performance.now();
+		let ok = 0;
+		let lastOut = "";
+		let lastCount = 0;
+		try {
+			for (let i = 0; i < total; i++) {
+				if (ctrl.signal.aborted) break;
+				const item = splitFiles[i].source;
+				const res = await runNativeSwitchJob({
+					action: "split",
+					uris: [item.uri],
+					names: [item.name],
+					outputName: item.name,
+					signal: ctrl.signal,
+					onProgress: (frac, msg) => setProgress({
+						message: msg || t("statusUnmerging"),
+						fraction: (i + frac) / total
+					})
+				});
+				lastOut = res.savedPath || res.outputName;
+				lastCount = res.memberCount ?? 0;
 				ok++;
 			}
 			if (!ctrl.signal.aborted && ok > 0) {
 				const dur = ((performance.now() - start) / 1e3).toFixed(2);
-				if (total === 1 && lastOut) showSaved(lastOut.name, lastOut.blob, `${dur}s · ${lastOut.count} files`);
+				if (total === 1) showSaved(lastOut, void 0, `${dur}s${lastCount ? ` · ${lastCount} files` : ""}`);
 				else showInfo(`${t("queueDoneSummary", {
 					ok,
 					total
@@ -22981,7 +23464,7 @@ var SwitchTab = () => {
 	const showKeysCard = action === "toFolder" || action === "fromFolder" || action === "unmerge" || action === "compress";
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(DragDropZone, {
 		hintText,
-		onFilesDropped: isFolderMode ? void 0 : addFiles,
+		onFilesDropped: isFolderMode ? void 0 : addWebFiles,
 		onFolderDropped: isFolderMode ? handleFolderDropped : void 0,
 		className: "flex h-full flex-col",
 		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -23044,7 +23527,7 @@ var SwitchTab = () => {
 							accept: allowedExtsFor(action).map((e) => `.${e}`).join(","),
 							className: "hidden",
 							onChange: (e) => {
-								if (e.target.files) addFiles(Array.from(e.target.files));
+								if (e.target.files) addWebFiles(Array.from(e.target.files));
 								e.target.value = "";
 							}
 						}),
@@ -23062,7 +23545,13 @@ var SwitchTab = () => {
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 							type: "button",
 							disabled: running,
-							onClick: () => isFolderMode ? folderInputRef.current?.click() : fileInputRef.current?.click(),
+							onClick: () => {
+								if (isFolderMode) {
+									if (nativeAndroid) handleNativeBrowseFolder();
+									else folderInputRef.current?.click();
+								} else if (nativeAndroid) handleNativeBrowseFiles();
+								else fileInputRef.current?.click();
+							},
 							className: "m3-filled-btn",
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Plus, { className: "h-4 w-4" }), isFolderMode ? t("xboxAddFolder") : t("btnBrowse")]
 						}),
@@ -23103,7 +23592,7 @@ var SwitchTab = () => {
 										className: "text-xs tabular-nums",
 										style: { color: "var(--md-on-surface-variant)" },
 										children: t("xboxFilesSummary", {
-											files: folder.files.length,
+											files: folder.fileCount,
 											size: formatBytes(folder.totalBytes, locale)
 										})
 									})]
@@ -23131,11 +23620,11 @@ var SwitchTab = () => {
 									className: "min-w-0",
 									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 										className: "truncate text-sm font-medium",
-										children: item.file.name
+										children: item.source.name
 									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 										className: "text-xs tabular-nums",
 										style: { color: item.error ? "var(--md-error)" : "var(--md-on-surface-variant)" },
-										children: item.error ? item.error : [formatBytes(item.file.size, locale), item.entries ? `${item.entries.length} entries` : null].filter(Boolean).join(" · ")
+										children: item.error ? item.error : [formatBytes(item.source.size, locale), item.entries ? `${item.entries.length} entries` : null].filter(Boolean).join(" · ")
 									})]
 								})]
 							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -23144,7 +23633,7 @@ var SwitchTab = () => {
 									item.entries && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 										type: "button",
 										onClick: () => setInspectModal({
-											filename: item.file.name,
+											filename: item.source.name,
 											entries: item.entries
 										}),
 										className: "glass-press flex min-h-[38px] min-w-[38px] items-center justify-center rounded-full opacity-80 hover:bg-white/10 hover:opacity-100 cursor-pointer",
@@ -23187,11 +23676,11 @@ var SwitchTab = () => {
 								className: "flex min-w-0 items-center gap-2",
 								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(KeyRound, {
 									className: "h-4 w-4 shrink-0",
-									style: { color: keysValid ? "var(--md-primary)" : action === "fromFolder" ? "var(--md-on-surface-variant)" : "var(--md-error)" }
+									style: { color: keysValid ? "var(--md-primary)" : action === "fromFolder" || action === "unmerge" ? "var(--md-on-surface-variant)" : "var(--md-error)" }
 								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 									className: "truncate text-sm font-medium",
-									style: { color: keysValid ? "var(--md-on-surface)" : action === "fromFolder" ? "var(--md-on-surface-variant)" : "var(--md-error)" },
-									children: keysName || (action === "fromFolder" ? t("switchKeysOptionalPack") : t("switchKeysRequired"))
+									style: { color: keysValid ? "var(--md-on-surface)" : action === "fromFolder" || action === "unmerge" ? "var(--md-on-surface-variant)" : "var(--md-error)" },
+									children: keysName || (action === "fromFolder" || action === "unmerge" ? t("switchKeysOptionalPack") : t("switchKeysRequired"))
 								})]
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
@@ -23207,7 +23696,7 @@ var SwitchTab = () => {
 							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 								type: "button",
 								disabled: running,
-								onClick: () => keysInputRef.current?.click(),
+								onClick: () => void handleBrowseKeys(),
 								className: "m3-outlined-btn shrink-0 !min-h-[38px] !py-1.5 !px-3.5 text-xs",
 								children: t("btnBrowseKeys")
 							})
@@ -23260,27 +23749,33 @@ var SwitchTab = () => {
 					}) : action === "merge" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 						type: "button",
 						disabled: mergeFiles.length < 2,
-						onClick: handleMerge,
+						onClick: () => void handleMerge(),
 						className: "m3-filled-btn",
 						children: t("btnMerge")
 					}) : action === "toFolder" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 						type: "button",
 						disabled: toFolderFiles.length === 0 || !keysValid,
-						onClick: handleToFolder,
+						onClick: () => void handleToFolder(),
 						className: "m3-filled-btn",
 						children: t("switchBtnToFolder")
 					}) : action === "fromFolder" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 						type: "button",
 						disabled: fromFolderQueue.length === 0,
-						onClick: handleFromFolder,
+						onClick: () => void handleFromFolder(),
 						className: "m3-filled-btn",
 						children: t("switchBtnFromFolder")
+					}) : action === "unmerge" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						disabled: splitFiles.length === 0,
+						onClick: () => void handleSplit(),
+						className: "m3-filled-btn",
+						children: t("btnUnmerge")
 					}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 						type: "button",
 						disabled: currentList.length === 0,
 						onClick: () => showInfo(t("switchNativeRequired")),
 						className: "m3-filled-btn",
-						children: action === "unmerge" ? t("btnUnmerge") : action === "compress" ? t("btnCompress") : t("btnDecompress")
+						children: action === "compress" ? t("btnCompress") : t("btnDecompress")
 					})
 				})
 			]
@@ -23355,7 +23850,7 @@ var SettingsView = ({ onBack }) => {
 		className: "flex h-full flex-col",
 		children: [
 			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("header", {
-				className: "glass-floating-dock mx-3 mt-3 flex h-14 shrink-0 items-center gap-3 rounded-full px-3",
+				className: "glass-floating-dock safe-top-header mx-3 flex h-14 shrink-0 items-center gap-3 rounded-full px-3",
 				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 					type: "button",
 					onClick: onBack,
@@ -23370,7 +23865,7 @@ var SettingsView = ({ onBack }) => {
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 				className: "flex-1 overflow-y-auto",
 				children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "mx-auto max-w-3xl space-y-5 p-4 pb-12",
+					className: "mx-auto max-w-3xl space-y-5 p-4 pb-[calc(var(--safe-bottom,0px)+40px)]",
 					children: [
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", {
 							className: "glass-card glass-refract-rim space-y-4 p-5",
@@ -23719,6 +24214,12 @@ var FinalRomShell = () => {
 	const { settings, updateSettings, themeFlavor, t } = useApp();
 	const [activeTab, setActiveTab] = (0, import_react.useState)("3ds");
 	const [showSettings, setShowSettings] = (0, import_react.useState)(false);
+	import_react.useEffect(() => {
+		syncSafeAreaFromNative();
+	}, []);
+	import_react.useEffect(() => {
+		syncSystemBarsTheme(themeFlavor === "white");
+	}, [themeFlavor]);
 	const navItems = [
 		{
 			id: "3ds",
@@ -23753,7 +24254,7 @@ var FinalRomShell = () => {
 		className: "relative z-10 flex h-full flex-col",
 		children: [
 			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("header", {
-				className: "glass-floating-dock mx-3 mt-3 flex h-14 shrink-0 items-center justify-between gap-2 rounded-full px-3.5 sm:px-5",
+				className: "glass-floating-dock safe-top-header mx-3 flex h-14 shrink-0 items-center justify-between gap-2 rounded-full px-3.5 sm:px-5",
 				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "flex min-w-0 items-center gap-2.5",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
@@ -23866,14 +24367,14 @@ var FinalRomShell = () => {
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("nav", {
 				"aria-label": "Mobile Navigation",
-				className: "glass-floating-dock mx-3 mb-3 flex sm:hidden shrink-0 items-center justify-around gap-1 rounded-full px-2 py-1.5",
+				className: "glass-floating-dock safe-bottom-dock mx-3 flex h-[58px] sm:hidden shrink-0 items-center justify-around gap-0.5 rounded-full px-1.5 py-1",
 				children: navItems.map((item) => {
 					const Icon = item.icon;
 					const selected = activeTab === item.id;
 					return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 						type: "button",
 						onClick: () => setActiveTab(item.id),
-						className: "glass-press flex min-h-[46px] flex-1 flex-col items-center justify-center gap-0.5 rounded-full py-1 text-[10px] font-medium cursor-pointer whitespace-nowrap",
+						className: "glass-press flex h-[48px] flex-1 flex-col items-center justify-center gap-0.5 rounded-full py-0.5 font-semibold cursor-pointer whitespace-nowrap",
 						style: selected ? {
 							background: "var(--glass-bg)",
 							border: "1px solid var(--glass-border)",
@@ -23884,10 +24385,10 @@ var FinalRomShell = () => {
 							color: "var(--md-on-surface-variant)"
 						},
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Icon, {
-							className: "h-4 w-4",
+							className: "h-[22px] w-[22px] shrink-0",
 							style: selected ? { color: "var(--md-primary)" } : void 0
 						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-							className: "truncate max-w-full px-1",
+							className: "truncate max-w-full px-0.5 text-[12px] font-semibold leading-none tracking-tight",
 							children: item.label
 						})]
 					}, item.id);
