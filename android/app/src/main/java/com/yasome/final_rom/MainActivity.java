@@ -736,21 +736,26 @@ public class MainActivity extends BridgeActivity {
                 try {
                     Uri romUri = Uri.parse(romUriStr);
                     Uri patchUri = Uri.parse(patchUriStr);
-                    String resJson = FinalRomPatcherEngine.applyPatch(
-                        getApplicationContext(),
-                        romUri,
-                        patchUri,
-                        patchName,
-                        outputName,
-                        ignoreChecksum,
-                        cancelled,
-                        cb
-                    );
-                    JSONObject obj = new JSONObject(resJson);
-                    String saved = obj.optString("savedPath", "");
-                    String outName = obj.optString("outputName", outputName);
-                    showToast("Salvo em " + saved);
-                    emitDone(jobId, true, saved, outName, resJson);
+                    try (FinalRomNativeOutput out = FinalRomNativeOutput.open(
+                        getApplicationContext(), outputName, "application/octet-stream", romUri
+                    )) {
+                        String resJson = FinalRomPatcherEngine.applyPatch(
+                            getApplicationContext(),
+                            romUri,
+                            patchUri,
+                            patchName,
+                            ignoreChecksum,
+                            out,
+                            cancelled,
+                            cb
+                        );
+                        String saved = out.commit();
+                        JSONObject obj = new JSONObject(resJson);
+                        obj.put("savedPath", saved);
+                        obj.put("outputName", out.getFilename());
+                        showToast("Salvo em " + saved);
+                        emitDone(jobId, true, saved, out.getFilename(), obj.toString());
+                    }
                 } catch (Exception e) {
                     emitError(jobId, e, cancelled.get());
                 } finally {
