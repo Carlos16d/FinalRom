@@ -18,7 +18,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 public final class FinalRomNativeOutput implements AutoCloseable {
     private final Context ctx;
@@ -383,6 +386,74 @@ public final class FinalRomNativeOutput implements AutoCloseable {
             }
         }
         return outFile;
+    }
+
+    private static List<String> sanitizeRelSegments(String relativePath) {
+        List<String> segs = new ArrayList<>(6);
+        if (relativePath == null || relativePath.isEmpty()) return segs;
+        int n = relativePath.length();
+        StringBuilder cur = new StringBuilder();
+        for (int i = 0; i <= n; i++) {
+            char c = (i < n) ? relativePath.charAt(i) : '/';
+            if (c == '/' || c == '\\') {
+                if (cur.length() > 0) {
+                    String s = cur.toString().trim();
+                    cur.setLength(0);
+                    if (!s.isEmpty() && !".".equals(s) && !"..".equals(s)) {
+                        segs.add(s);
+                    }
+                }
+            } else {
+                if (c < 0x20 || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+                    cur.append('_');
+                } else {
+                    cur.append(c);
+                }
+            }
+        }
+        return segs;
+    }
+
+    public static List<File> resolveSafeChildFilesFast(File rootDir, List<String> relPaths) throws IOException {
+        String rootCanon = rootDir.getCanonicalPath();
+        String rootPrefix = rootCanon.endsWith(File.separator) ? rootCanon : (rootCanon + File.separator);
+        Map<String, File> dirCache = new HashMap<>(256);
+        dirCache.put("", rootDir);
+
+        List<File> out = new ArrayList<>(relPaths.size());
+        for (int i = 0; i < relPaths.size(); i++) {
+            String raw = relPaths.get(i);
+            List<String> segs = sanitizeRelSegments(raw);
+            if (segs.isEmpty()) {
+                throw new IOException("Empty target path: " + raw);
+            }
+            int lastIdx = segs.size() - 1;
+            File parentDir = rootDir;
+            if (lastIdx > 0) {
+                StringBuilder keySb = new StringBuilder();
+                for (int j = 0; j < lastIdx; j++) {
+                    if (j > 0) keySb.append('/');
+                    keySb.append(segs.get(j));
+                    String key = keySb.toString();
+                    File cached = dirCache.get(key);
+                    if (cached == null) {
+                        File nextDir = new File(parentDir, segs.get(j));
+                        if (!nextDir.isDirectory() && !nextDir.mkdirs() && !nextDir.isDirectory()) {
+                            throw new IOException("Failed to create folder: " + nextDir.getAbsolutePath());
+                        }
+                        String canon = nextDir.getCanonicalPath();
+                        if (!canon.equals(rootCanon) && !canon.startsWith(rootPrefix)) {
+                            throw new IOException("Unsafe path traversal: " + raw);
+                        }
+                        dirCache.put(key, nextDir);
+                        cached = nextDir;
+                    }
+                    parentDir = cached;
+                }
+            }
+            out.add(new File(parentDir, segs.get(lastIdx)));
+        }
+        return out;
     }
 
     public static void scanFileOrDirectory(Context ctx, File target) {

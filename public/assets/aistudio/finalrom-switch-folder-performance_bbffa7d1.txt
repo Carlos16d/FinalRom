@@ -1,0 +1,132 @@
+diff --git a/android/app/src/main/java/com/yasome/final_rom/FinalRomSwitchEngine.java b/android/app/src/main/java/com/yasome/final_rom/FinalRomSwitchEngine.java
+--- a/android/app/src/main/java/com/yasome/final_rom/FinalRomSwitchEngine.java
++++ b/android/app/src/main/java/com/yasome/final_rom/FinalRomSwitchEngine.java
+@@ -38,5 +38,4 @@ import java.util.concurrent.atomic.AtomicBoolean;
+ import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.concurrent.atomic.AtomicLong;
+-import java.util.zip.CRC32;
+ import java.util.zip.ZipEntry;
+ import java.util.zip.ZipOutputStream;
+@@ -50,6 +49,7 @@ public final class FinalRomSwitchEngine {
+ 
+     private static final int IO_BUF_BYTES = 4 * 1024 * 1024;
+     private static final int IVFC_BLOCK = 0x4000;
++    private static final ThreadLocal<Cipher> NCA_CTR_CIPHER = new ThreadLocal<>();
+ 
+     public interface ProgressCallback {
+         void onProgress(double fraction, String message);
+@@ -325,7 +325,11 @@ public final class FinalRomSwitchEngine {
+         long alignedRel = relStartInNca - padFront;
+         byte[] enc = readChannelSlice(ch, ncaFileStart + alignedRel, padFront + length);
+         byte[] iv = makeNcaCtrIv(upperNonce8, alignedRel, generationOverride);
+-        Cipher cipher = Cipher.getInstance("AES/CTR/NoPadding");
++        Cipher cipher = NCA_CTR_CIPHER.get();
++        if (cipher == null) {
++            cipher = Cipher.getInstance("AES/CTR/NoPadding");
++            NCA_CTR_CIPHER.set(cipher);
++        }
+         cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(rawKey16, 0, 16, "AES"), new IvParameterSpec(iv));
+         byte[] dec = cipher.doFinal(enc);
+         if (padFront == 0 && dec.length == length) return dec;
+@@ -1121,7 +1125,9 @@ public final class FinalRomSwitchEngine {
+             int threads = Math.min(8, Math.max(2, Runtime.getRuntime().availableProcessors()));
+             ExecutorService pool = Executors.newFixedThreadPool(threads);
+             AtomicLong doneBytes = new AtomicLong(0);
++            AtomicLong lastProgressBytes = new AtomicLong(0);
+             AtomicInteger doneCount = new AtomicInteger(0);
+             int totalFiles = planned.size();
++            final long progressStep = Math.max(8L * 1024 * 1024, denom / 200L);
+ 
+             try {
+@@ -1134,11 +1140,5 @@ public final class FinalRomSwitchEngine {
+                 };
+                 final List<ParcelFileDescriptor> allOpenedPfds = Collections.synchronizedList(new ArrayList<>());
+-                final ThreadLocal<byte[]> tlBuf = new ThreadLocal<byte[]>() {
+-                    @Override
+-                    protected byte[] initialValue() {
+-                        return new byte[IO_BUF_BYTES];
+-                    }
+-                };
+ 
+                 List<Future<Void>> futures = new ArrayList<>(totalFiles);
+                 for (int i = 0; i < totalFiles; i++) {
+@@ -1149,7 +1147,6 @@ public final class FinalRomSwitchEngine {
+                         if (pf.size == 0) {
+                             new FileOutputStream(outFile).close();
+                         } else {
+                             Map<Uri, FileChannel> chMap = tlChannels.get();
+-                            byte[] buf = tlBuf.get();
+                             try (FileOutputStream fos = new FileOutputStream(outFile);
+                                  FileChannel fOut = fos.getChannel()) {
+@@ -1165,17 +1162,19 @@ public final class FinalRomSwitchEngine {
+                                     long pos = 0;
+                                     while (pos < seg.length) {
+                                         if (cancelled.get()) throw new RuntimeException("Cancelled");
+-                                        int take = (int) Math.min(buf.length, seg.length - pos);
++                                        int take = (int) Math.min(IO_BUF_BYTES, seg.length - pos);
+                                         byte[] dec = decryptNcaCtrRange(
+                                             inCh, seg.ncaStart, seg.rawKey16, seg.upperNonce8,
+                                             seg.relInNca + pos, take, seg.generation
+                                         );
+                                         writeChannel(fOut, dec, 0, dec.length);
+                                         pos += dec.length;
+                                         long d = doneBytes.addAndGet(dec.length);
+-                                        if ((doneCount.get() & 15) == 0) {
++                                        long last = lastProgressBytes.get();
++                                        if (d - last >= progressStep && lastProgressBytes.compareAndSet(last, d)) {
+                                             cb.onProgress(0.15 + 0.84 * ((double) d / denom),
+-                                                "Extraindo: " + doneCount.get() + " / " + totalFiles);
++                                                "Extraindo: " + Math.round(100.0 * d / denom) + "% · "
++                                                    + doneCount.get() + " / " + totalFiles);
+                                         }
+                                     }
+                                 }
+@@ -1213,34 +1215,18 @@ public final class FinalRomSwitchEngine {
+         // ZIP fallback if direct folder write isn't permitted
+         try (FinalRomNativeOutput zipOut = FinalRomNativeOutput.open(ctx, folderStem + "_folder.zip", "application/zip", uris.get(0))) {
+             BufferedOutputStream bos = new BufferedOutputStream(Channels.newOutputStream(zipOut.getChannel()), 1024 * 1024);
+             ZipOutputStream zos = new ZipOutputStream(bos);
+-            zos.setMethod(ZipOutputStream.STORED);
+-            CRC32 crc = new CRC32();
++            // A zero-compression DEFLATED stream allows ZipOutputStream to calculate CRC
++            // while writing, avoiding a full extra read/decrypt pass for every file.
++            zos.setMethod(ZipEntry.DEFLATED);
++            zos.setLevel(java.util.zip.Deflater.NO_COMPRESSION);
+             long doneBytes = 0;
+ 
+             for (int i = 0; i < planned.size(); i++) {
+                 PlannedFile pf = planned.get(i);
+                 if (cancelled.get()) throw new RuntimeException("Cancelled");
+-                // Compute CRC then write
+-                crc.reset();
+-                for (SegmentSpec seg : pf.segments) {
+-                    try (ParcelFileDescriptor pfd = resolver.openFileDescriptor(seg.uri, "r");
+-                         FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
+-                         FileChannel inCh = fis.getChannel()) {
+-                        long pos = 0;
+-                        while (pos < seg.length) {
+-                            int take = (int) Math.min(IO_BUF_BYTES, seg.length - pos);
+-                            byte[] dec = decryptNcaCtrRange(inCh, seg.ncaStart, seg.rawKey16, seg.upperNonce8, seg.relInNca + pos, take, seg.generation);
+-                            crc.update(dec);
+-                            pos += dec.length;
+-                        }
+-                    }
+-                }
+                 ZipEntry ze = new ZipEntry(folderStem + "/" + pf.relPath);
+-                ze.setMethod(ZipEntry.STORED);
+-                ze.setSize(pf.size);
+-                ze.setCompressedSize(pf.size);
+-                ze.setCrc(crc.getValue());
++                ze.setMethod(ZipEntry.DEFLATED);
+                 zos.putNextEntry(ze);
+                 for (SegmentSpec seg : pf.segments) {
+                     try (ParcelFileDescriptor pfd = resolver.openFileDescriptor(seg.uri, "r");
+@@ -1260,7 +1247,8 @@ public final class FinalRomSwitchEngine {
+                 }
+                 zos.closeEntry();
+                 cb.onProgress(0.15 + 0.84 * ((double) doneBytes / denom), "Empacotando ZIP: " + (i + 1) + "/" + planned.size());
+             }
++            zos.finish();
+             zos.flush();
+             bos.flush();
+             cb.onProgress(1.0, "Concluído!");
