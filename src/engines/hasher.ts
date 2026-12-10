@@ -251,7 +251,7 @@ class Md5Digest {
 // Incremental SHA-1 (FIPS 180-4)
 // ---------------------------------------------------------------------------
 
-class Sha1Digest {
+export class Sha1Digest {
   private h0 = 0x67452301;
   private h1 = 0xefcdab89;
   private h2 = 0x98badcfe;
@@ -340,7 +340,7 @@ class Sha1Digest {
     }
   }
 
-  hex(): string {
+  digest(): Uint8Array {
     const rem = this.bufLen;
     const zeroPad = rem < 56 ? 56 - rem : 120 - rem;
     const tail = new Uint8Array(zeroPad + 8);
@@ -350,9 +350,19 @@ class Sha1Digest {
     dv.setBigUint64(zeroPad, bitLen, false);
     this.update(tail);
 
-    return [this.h0, this.h1, this.h2, this.h3, this.h4]
-      .map((v) => v.toString(16).padStart(8, '0'))
-      .join('');
+    const out = new Uint8Array(20);
+    const outDv = new DataView(out.buffer);
+    outDv.setUint32(0, this.h0, false);
+    outDv.setUint32(4, this.h1, false);
+    outDv.setUint32(8, this.h2, false);
+    outDv.setUint32(12, this.h3, false);
+    outDv.setUint32(16, this.h4, false);
+    return out;
+  }
+
+  hex(): string {
+    const raw = this.digest();
+    return Array.from(raw, (b) => b.toString(16).padStart(2, '0')).join('');
   }
 }
 

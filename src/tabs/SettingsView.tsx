@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
+  CheckCircle2,
   ExternalLink,
+  HardDrive,
   Info,
   Minus,
   Moon,
@@ -9,6 +11,12 @@ import {
   Sparkles,
   Sun,
 } from 'lucide-react';
+import {
+  hasAllFilesAccess,
+  isNativeAndroid,
+  onStoragePermissionChange,
+  requestAllFilesAccess,
+} from '../utils/androidNative';
 import { useApp } from '../components/AppContext';
 import { CreditsDialog } from '../components/Dialogs';
 import {
@@ -51,6 +59,20 @@ const THEME_CARDS: Array<{
 export const SettingsView: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const { settings, updateSettings, t, showInfo } = useApp();
   const [creditsOpen, setCreditsOpen] = useState(false);
+  const [nativeAndroid] = useState(() => isNativeAndroid());
+  const [storageGranted, setStorageGranted] = useState(() => hasAllFilesAccess());
+
+  useEffect(() => {
+    if (!nativeAndroid) return;
+    setStorageGranted(hasAllFilesAccess());
+    const unsub = onStoragePermissionChange((ok) => setStorageGranted(ok));
+    const onFocus = () => setStorageGranted(hasAllFilesAccess());
+    window.addEventListener('focus', onFocus);
+    return () => {
+      unsub();
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [nativeAndroid]);
 
   const effective = resolveEffectiveTuning(settings);
   const tuningLocked = settings.performancePreset !== 'custom';
@@ -322,6 +344,34 @@ export const SettingsView: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             <h2 className="text-sm font-bold uppercase tracking-wide opacity-80">
               {t('settingsGroupSystem')}
             </h2>
+
+            {nativeAndroid && (
+              <div className="flex min-h-[52px] items-center justify-between gap-3 rounded-2xl px-3 py-2">
+                <div className="flex min-w-0 items-center gap-3">
+                  <HardDrive
+                    className="h-5 w-5 shrink-0"
+                    style={{ color: storageGranted ? 'var(--md-success)' : 'var(--md-primary)' }}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium">{t('androidStorageTitle')}</div>
+                    <div className="text-xs" style={{ color: 'var(--md-on-surface-variant)' }}>
+                      {storageGranted ? t('androidStorageGranted') : t('androidStorageDesc')}
+                    </div>
+                  </div>
+                </div>
+                {storageGranted ? (
+                  <CheckCircle2 className="h-5 w-5 shrink-0" style={{ color: 'var(--md-success)' }} />
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => requestAllFilesAccess()}
+                    className="m3-filled-btn shrink-0 !min-h-[36px] !py-1.5 !px-3.5 text-xs whitespace-nowrap"
+                  >
+                    {t('androidStorageGrantBtn')}
+                  </button>
+                )}
+              </div>
+            )}
 
             <button
               type="button"

@@ -19,7 +19,7 @@ import {
   PatchReport,
   verifyPatchCompatibility,
 } from '../engines/patcher';
-import { downloadBlob, getStem } from '../utils/format';
+import { downloadBlobAsync, getStem } from '../utils/format';
 
 export const PatcherTab: React.FC = () => {
   const { settings, t, showError, showSaved } = useApp();
@@ -83,9 +83,9 @@ export const PatcherTab: React.FC = () => {
       const blob = new Blob([report.output.buffer as ArrayBuffer], {
         type: 'application/octet-stream',
       });
+      const saved = await downloadBlobAsync(blob, filename);
       setResult({ report, blob, filename, durationSec });
-      downloadBlob(blob, filename);
-      showSaved(filename, blob, `${durationSec}s`);
+      showSaved(saved.savedPath || filename, blob, `${durationSec}s`);
     } catch (err) {
       showError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -277,7 +277,7 @@ export const PatcherTab: React.FC = () => {
                 </span>
                 <button
                   type="button"
-                  onClick={() => downloadBlob(result.blob, result.filename)}
+                  onClick={() => void downloadBlobAsync(result.blob, result.filename)}
                   className="m3-outlined-btn !min-h-[38px] !py-1 !px-3 text-xs"
                 >
                   <Download className="h-3.5 w-3.5" />

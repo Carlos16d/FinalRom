@@ -1,3 +1,8 @@
+import {
+  FinalRomAndroidInterface,
+  getSaveServerInfo,
+} from './androidNative';
+
 export function formatBytes(bytes: number, locale = 'en'): string {
   if (bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -37,19 +42,6 @@ export function formatPercentChange(before: number, after: number): string {
   return `${sign}${diff.toFixed(1)}%`;
 }
 
-interface FinalRomAndroidBridge {
-  beginDownload(filename: string, mimeType: string): string;
-  writeChunk(id: string, base64Chunk: string): boolean;
-  finishDownload(id: string): string;
-  abortDownload(id: string): void;
-}
-
-declare global {
-  interface Window {
-    FinalRomAndroid?: FinalRomAndroidBridge;
-  }
-}
-
 function triggerBrowserDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -74,43 +66,78 @@ function readBlobSliceAsBase64(slice: Blob): Promise<string> {
   });
 }
 
+async function saveViaLoopbackServer(blob: Blob, filename: string): Promise<string | null> {
+  const info = getSaveServerInfo();
+  if (!info) return null;
+
+  try {
+    const mime = blob.type || 'application/octet-stream';
+    const endpoint =
+      `${info.url}?token=${encodeURIComponent(info.token)}` +
+      `&name=${encodeURIComponent(filename)}` +
+      `&mime=${encodeURIComponent(mime)}`;
+
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      body: blob,
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { path?: string };
+    return json.path || `Downloads/FinalROM/${filename}`;
+  } catch {
+    return null;
+  }
+}
+
 async function saveViaAndroidBridge(
-  bridge: FinalRomAndroidBridge,
+  bridge: FinalRomAndroidInterface,
   blob: Blob,
   filename: string,
-): Promise<boolean> {
+): Promise<string | null> {
   const id = bridge.beginDownload(filename, blob.type || 'application/octet-stream');
-  if (!id) return false;
+  if (!id) return null;
 
-  const CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB chunks keep Android WebView heap low for multi-GB ROMs
+  const CHUNK_BYTES = 2 * 1024 * 1024;
   try {
     for (let offset = 0; offset < blob.size; offset += CHUNK_BYTES) {
       const slice = blob.slice(offset, Math.min(blob.size, offset + CHUNK_BYTES));
       const b64 = await readBlobSliceAsBase64(slice);
       if (!bridge.writeChunk(id, b64)) {
         bridge.abortDownload(id);
-        return false;
+        return null;
       }
     }
     const savedPath = bridge.finishDownload(id);
-    return savedPath.length > 0;
+    return savedPath.length > 0 ? savedPath : null;
   } catch {
     bridge.abortDownload(id);
-    return false;
+    return null;
   }
 }
 
-export function downloadBlob(blob: Blob, filename: string): void {
+export async function downloadBlobAsync(
+  blob: Blob,
+  filename: string,
+): Promise<{ savedPath?: string }> {
   const bridge = typeof window !== 'undefined' ? window.FinalRomAndroid : undefined;
   if (bridge) {
-    void saveViaAndroidBridge(bridge, blob, filename).then((ok) => {
-      if (!ok) {
-        triggerBrowserDownload(blob, filename);
-      }
-    });
-    return;
+    // Fast path: raw binary POST over 127.0.0.1 loopback (no Base64 IPC overhead, zero .pending stall)
+    const loopbackPath = await saveViaLoopbackServer(blob, filename);
+    if (loopbackPath) {
+      return { savedPath: loopbackPath };
+    }
+    // Legacy chunked JNI fallback
+    const chunkPath = await saveViaAndroidBridge(bridge, blob, filename);
+    if (chunkPath) {
+      return { savedPath: chunkPath };
+    }
   }
   triggerBrowserDownload(blob, filename);
+  return {};
+}
+
+export function downloadBlob(blob: Blob, filename: string): void {
+  void downloadBlobAsync(blob, filename);
 }
 
 export function getExtension(name: string): string {

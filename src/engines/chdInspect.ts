@@ -36,7 +36,7 @@ export async function inspectChdFile(file: File): Promise<ChdInspection> {
     return { bytes: file.size, isDvd: false, isXbox: false, trackCount };
   }
   if (lower.endsWith('.chd')) {
-    if (file.size < 124) return { bytes: file.size, isDvd: false, isXbox: false };
+    if (file.size < 108) return { bytes: file.size, isDvd: false, isXbox: false };
     const hdr = new Uint8Array(await file.slice(0, 124).arrayBuffer());
     const magic = String.fromCharCode(...hdr.subarray(0, 8));
     if (magic !== 'MComprHD') {
@@ -44,7 +44,7 @@ export async function inspectChdFile(file: File): Promise<ChdInspection> {
     }
     const dv = new DataView(hdr.buffer);
     const version = dv.getUint32(12, false);
-    if (version === 5) {
+    if (version === 5 && hdr.length >= 124) {
       const codecs: string[] = [];
       for (let i = 0; i < 4; i++) {
         const tag = String.fromCharCode(
@@ -58,7 +58,6 @@ export async function inspectChdFile(file: File): Promise<ChdInspection> {
       const logicalBytes = Number(dv.getBigUint64(32, false));
       const hunkBytes = dv.getUint32(56, false);
       const unitBytes = dv.getUint32(60, false);
-      // CD frames are 2448 bytes; DVD sectors are 2048 bytes
       const isDvd = unitBytes === 2048 || logicalBytes > DVD_THRESHOLD_BYTES;
       return {
         bytes: file.size,
@@ -68,6 +67,23 @@ export async function inspectChdFile(file: File): Promise<ChdInspection> {
         logicalBytes,
         hunkBytes,
         codecs,
+      };
+    }
+    if ((version === 3 || version === 4) && hdr.length >= 108) {
+      const compression = dv.getUint32(20, false);
+      const logicalBytes = Number(dv.getBigUint64(28, false));
+      const hunkBytes = dv.getUint32(44, false);
+      const isDvd =
+        (hunkBytes % 2048 === 0 && hunkBytes % 2448 !== 0) ||
+        logicalBytes > DVD_THRESHOLD_BYTES;
+      return {
+        bytes: file.size,
+        isDvd,
+        isXbox: false,
+        chdVersion: version,
+        logicalBytes,
+        hunkBytes,
+        codecs: compression === 1 ? ['zlib'] : compression === 0 ? ['none'] : [`codec#${compression}`],
       };
     }
     return {

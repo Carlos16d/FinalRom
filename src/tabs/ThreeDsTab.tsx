@@ -19,11 +19,20 @@ import {
   ThreeDsKeys,
   ThreeDsResult,
 } from '../engines/threeDs';
-import { downloadBlob, formatBytes } from '../utils/format';
+import {
+  isNativeAndroid,
+  pickNativeFiles,
+  runNative3dsJob,
+} from '../utils/androidNative';
+import { downloadBlobAsync, formatBytes, getStem } from '../utils/format';
 
 type ThreeDsMode = 'single' | 'batch';
 type ThreeDsAction = 'decrypt' | 'encrypt' | 'toCia' | 'to3ds';
 type BatchStatus = 'idle' | 'running' | 'success' | 'failure';
+
+type ThreeDsSource =
+  | { kind: 'web'; id: string; name: string; size: number; file: File }
+  | { kind: 'native'; id: string; name: string; size: number; uri: string };
 
 function isThreeDsOrCia(filename: string): boolean {
   const lower = filename.toLowerCase();
@@ -38,9 +47,23 @@ function is3dsFile(filename: string): boolean {
   return filename.toLowerCase().endsWith('.3ds');
 }
 
+function outputNameForAction(inputName: string, action: ThreeDsAction): string {
+  const stem = getStem(inputName);
+  switch (action) {
+    case 'toCia':
+      return `${stem}.cia`;
+    case 'to3ds':
+      return `${stem}.3ds`;
+    case 'decrypt':
+      return `${stem}_decrypted.3ds`;
+    case 'encrypt':
+      return `${stem}_encrypted.3ds`;
+  }
+}
+
 interface BatchItem {
   id: string;
-  file: File;
+  source: ThreeDsSource;
   status: BatchStatus;
   fraction: number;
   message: string;
@@ -50,6 +73,16 @@ interface BatchItem {
   error?: string;
   resultBlob?: Blob;
   resultName?: string;
+  savedPath?: string;
+}
+
+interface UnifiedSingleResult {
+  alreadyDecrypted: boolean;
+  outputBlob?: Blob;
+  outputName?: string;
+  savedPath?: string;
+  trimmedBytes?: number;
+  durationSec: string;
 }
 
 const STORAGE_3DS_KEYS_TEXT = 'finalrom_3ds_keys_text_v1';
@@ -58,7 +91,11 @@ const STORAGE_3DS_KEYS_NAME = 'finalrom_3ds_keys_name_v1';
 export const ThreeDsTab: React.FC = () => {
   const { settings, locale, t, showError, showInfo, showSaved } = useApp();
 
+  const [nativeAndroid] = useState(() => isNativeAndroid());
   const [mode, setMode] = useState<ThreeDsMode>('single');
+  const [keysText, setKeysText] = useState<string | null>(() =>
+    localStorage.getItem(STORAGE_3DS_KEYS_TEXT),
+  );
   const [keysName, setKeysName] = useState<string | null>(() =>
     localStorage.getItem(STORAGE_3DS_KEYS_NAME),
   );
@@ -73,16 +110,13 @@ export const ThreeDsTab: React.FC = () => {
   });
 
   // Single state
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedSource, setSelectedSource] = useState<ThreeDsSource | null>(null);
   const [singleRunning, setSingleRunning] = useState(false);
   const [singleProgress, setSingleProgress] = useState<{ fraction: number; message: string }>({
     fraction: 0,
     message: '',
   });
-  const [singleResult, setSingleResult] = useState<{
-    res: ThreeDsResult;
-    durationSec: string;
-  } | null>(null);
+  const [singleResult, setSingleResult] = useState<UnifiedSingleResult | null>(null);
 
   // Batch state
   const [batchItems, setBatchItems] = useState<BatchItem[]>([]);
@@ -97,6 +131,7 @@ export const ThreeDsTab: React.FC = () => {
 
   useEffect(() => {
     const onCleared = () => {
+      setKeysText(null);
       setKeysName(null);
       setParsedKeys(null);
     };
@@ -112,6 +147,7 @@ export const ThreeDsTab: React.FC = () => {
       const keys = parseThreeDsKeys(text);
       localStorage.setItem(STORAGE_3DS_KEYS_TEXT, text);
       localStorage.setItem(STORAGE_3DS_KEYS_NAME, file.name);
+      setKeysText(text);
       setKeysName(file.name);
       setParsedKeys(keys);
     } catch (err) {
@@ -119,22 +155,30 @@ export const ThreeDsTab: React.FC = () => {
     }
   };
 
-  const addBatchFiles = (files: File[]) => {
-    const valid = files.filter((f) => isThreeDsOrCia(f.name));
+  const toWebSource = (file: File): ThreeDsSource => ({
+    kind: 'web',
+    id: `${file.name}:${file.size}-${Math.random().toString(36).slice(2)}`,
+    name: file.name,
+    size: file.size,
+    file,
+  });
+
+  const addBatchSources = (sources: ThreeDsSource[]) => {
+    const valid = sources.filter((s) => isThreeDsOrCia(s.name));
     if (valid.length === 0) {
-      showError(t('dragDropOnly3ds'));
+      if (sources.length > 0) showError(t('dragDropOnly3ds'));
       return;
     }
     setBatchItems((prev) => {
-      const existingKeys = new Set(prev.map((i) => `${i.file.name}:${i.file.size}`));
+      const existingKeys = new Set(prev.map((i) => `${i.source.name}:${i.source.size}`));
       const added: BatchItem[] = [];
-      for (const file of valid) {
-        const key = `${file.name}:${file.size}`;
+      for (const source of valid) {
+        const key = `${source.name}:${source.size}`;
         if (!existingKeys.has(key)) {
           existingKeys.add(key);
           added.push({
-            id: `${key}-${Math.random().toString(36).slice(2)}`,
-            file,
+            id: source.id,
+            source,
             status: 'idle',
             fraction: 0,
             message: '',
@@ -149,53 +193,112 @@ export const ThreeDsTab: React.FC = () => {
     if (mode === 'single') {
       const found = files.find((f) => isThreeDsOrCia(f.name));
       if (found) {
-        setSelectedFile(found);
+        setSelectedSource(toWebSource(found));
         setSingleResult(null);
       } else {
         showError(t('dragDropOnly3ds'));
       }
     } else {
-      addBatchFiles(files);
+      addBatchSources(files.map(toWebSource));
     }
   };
 
-  const executeFileAction = async (
-    file: File,
+  const handleNativeBrowseSingle = async () => {
+    const picked = await pickNativeFiles(false);
+    if (picked.length === 0) return;
+    const f = picked[0];
+    if (!isThreeDsOrCia(f.name)) {
+      showError(t('dragDropOnly3ds'));
+      return;
+    }
+    setSelectedSource({
+      kind: 'native',
+      id: `${f.uri}-${Date.now()}`,
+      name: f.name,
+      size: f.size,
+      uri: f.uri,
+    });
+    setSingleResult(null);
+  };
+
+  const handleNativeBrowseBatch = async () => {
+    const picked = await pickNativeFiles(true);
+    if (picked.length === 0) return;
+    addBatchSources(
+      picked.map((f) => ({
+        kind: 'native' as const,
+        id: `${f.uri}-${Math.random().toString(36).slice(2)}`,
+        name: f.name,
+        size: f.size,
+        uri: f.uri,
+      })),
+    );
+  };
+
+  const executeSourceAction = async (
+    source: ThreeDsSource,
     action: ThreeDsAction,
     signal: AbortSignal,
     onProgress: (p: { fraction: number; message: string }) => void,
-  ): Promise<ThreeDsResult> => {
-    if (action === 'toCia') {
-      if (!is3dsFile(file.name)) {
-        throw new Error(t('errInvalidFileType'));
-      }
-      return convert3dsToCia(file, parsedKeys, { signal, onProgress });
+  ): Promise<{
+    alreadyDecrypted: boolean;
+    outputBlob?: Blob;
+    outputName?: string;
+    savedPath?: string;
+    trimmedBytes?: number;
+  }> => {
+    if (action === 'toCia' && !is3dsFile(source.name)) {
+      throw new Error(t('errInvalidFileType'));
     }
-    if (action === 'to3ds') {
-      if (!isCiaFile(file.name)) {
-        throw new Error(t('errInvalidFileType'));
-      }
-      return convertCiaTo3ds(file, parsedKeys, {
+    if (action === 'to3ds' && !isCiaFile(source.name)) {
+      throw new Error(t('errInvalidFileType'));
+    }
+    if ((action === 'decrypt' || action === 'encrypt') && !parsedKeys) {
+      throw new Error(t('keysRequired3ds'));
+    }
+    if ((action === 'decrypt' || action === 'encrypt') && !is3dsFile(source.name)) {
+      throw new Error(t('errInvalidFileType'));
+    }
+
+    if (source.kind === 'native') {
+      const outputName = outputNameForAction(source.name, action);
+      const res = await runNative3dsJob({
+        action,
+        uri: source.uri,
+        outputName,
+        keysText: keysText ?? '',
+        trim: settings.trimPadding,
+        signal,
+        onProgress: (fraction, message) => onProgress({ fraction, message }),
+      });
+      return {
+        alreadyDecrypted: res.alreadyDecrypted,
+        savedPath: res.savedPath,
+        outputName: res.outputName || outputName,
+      };
+    }
+
+    let webRes: ThreeDsResult;
+    if (action === 'toCia') {
+      webRes = await convert3dsToCia(source.file, parsedKeys, { signal, onProgress });
+    } else if (action === 'to3ds') {
+      webRes = await convertCiaTo3ds(source.file, parsedKeys, {
+        trim: settings.trimPadding,
+        signal,
+        onProgress,
+      });
+    } else {
+      webRes = await processThreeDsRom(source.file, action, parsedKeys!, {
         trim: settings.trimPadding,
         signal,
         onProgress,
       });
     }
-    if (!parsedKeys) {
-      throw new Error(t('keysRequired3ds'));
-    }
-    if (!is3dsFile(file.name)) {
-      throw new Error(t('errInvalidFileType'));
-    }
-    return processThreeDsRom(file, action, parsedKeys, {
-      trim: settings.trimPadding,
-      signal,
-      onProgress,
-    });
+    return webRes;
   };
 
   const runSingle = async (action: ThreeDsAction) => {
-    if (!selectedFile) return;
+    if (!selectedSource) return;
     if ((action === 'decrypt' || action === 'encrypt') && !parsedKeys) {
       showError(t('keysRequired3ds'));
       return;
@@ -207,16 +310,21 @@ export const ThreeDsTab: React.FC = () => {
     setSingleProgress({ fraction: 0, message: t('statusIdle') });
     const started = performance.now();
     try {
-      const res = await executeFileAction(selectedFile, action, ctrl.signal, (p) =>
+      const res = await executeSourceAction(selectedSource, action, ctrl.signal, (p) =>
         setSingleProgress(p),
       );
+      let savedPath = res.savedPath;
+      if (!res.alreadyDecrypted && res.outputBlob && res.outputName) {
+        const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
+        savedPath = saved.savedPath || savedPath;
+      }
       const durationSec = ((performance.now() - started) / 1000).toFixed(2);
-      setSingleResult({ res, durationSec });
+      setSingleResult({ ...res, savedPath, durationSec });
+
       if (res.alreadyDecrypted) {
         showInfo(t('alreadyDecryptedMessage'));
-      } else if (res.outputBlob && res.outputName) {
-        downloadBlob(res.outputBlob, res.outputName);
-        showSaved(res.outputName, res.outputBlob, `${durationSec}s`);
+      } else if (savedPath || (res.outputBlob && res.outputName)) {
+        showSaved(savedPath || res.outputName || selectedSource.name, res.outputBlob, `${durationSec}s`);
       }
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
@@ -249,6 +357,7 @@ export const ThreeDsTab: React.FC = () => {
         error: undefined,
         resultBlob: undefined,
         resultName: undefined,
+        savedPath: undefined,
       })),
     );
 
@@ -263,17 +372,19 @@ export const ThreeDsTab: React.FC = () => {
         prev.map((x, idx) => (idx === i ? { ...x, status: 'running', fraction: 0 } : x)),
       );
       try {
-        const res = await executeFileAction(item.file, action, ctrl.signal, (p) => {
+        const res = await executeSourceAction(item.source, action, ctrl.signal, (p) => {
           setBatchItems((prev) =>
             prev.map((x, idx) =>
               idx === i ? { ...x, fraction: p.fraction, message: p.message } : x,
             ),
           );
         });
-        const dur = ((performance.now() - itemStart) / 1000).toFixed(2);
+        let savedPath = res.savedPath;
         if (res.outputBlob && res.outputName && !res.alreadyDecrypted) {
-          downloadBlob(res.outputBlob, res.outputName);
+          const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
+          savedPath = saved.savedPath || savedPath;
         }
+        const dur = ((performance.now() - itemStart) / 1000).toFixed(2);
         successCount++;
         setBatchItems((prev) =>
           prev.map((x, idx) =>
@@ -287,6 +398,7 @@ export const ThreeDsTab: React.FC = () => {
                   durationSec: dur,
                   resultBlob: res.outputBlob,
                   resultName: res.outputName,
+                  savedPath,
                 }
               : x,
           ),
@@ -326,7 +438,12 @@ export const ThreeDsTab: React.FC = () => {
       ? 0
       : batchItems.reduce(
           (sum, it) =>
-            sum + (it.status === 'success' || it.status === 'failure' ? 1 : it.status === 'running' ? it.fraction : 0),
+            sum +
+            (it.status === 'success' || it.status === 'failure'
+              ? 1
+              : it.status === 'running'
+                ? it.fraction
+                : 0),
           0,
         ) / batchItems.length;
   let etaText = '';
@@ -417,11 +534,11 @@ export const ThreeDsTab: React.FC = () => {
             <div className="space-y-4">
               <div className="m3-card glass-refract-rim flex flex-col items-center justify-center gap-3 p-6 text-center">
                 <p className="max-w-full truncate text-base font-medium">
-                  {selectedFile ? selectedFile.name : t('errNoFileSelected')}
+                  {selectedSource ? selectedSource.name : t('errNoFileSelected')}
                 </p>
-                {selectedFile && (
+                {selectedSource && (
                   <p style={{ color: 'var(--md-on-surface-variant)' }} className="text-xs tabular-nums">
-                    {formatBytes(selectedFile.size, locale)}
+                    {formatBytes(selectedSource.size, locale)}
                   </p>
                 )}
                 <input
@@ -432,7 +549,7 @@ export const ThreeDsTab: React.FC = () => {
                   onChange={(e) => {
                     const f = e.target.files?.[0];
                     if (f) {
-                      setSelectedFile(f);
+                      setSelectedSource(toWebSource(f));
                       setSingleResult(null);
                     }
                     e.target.value = '';
@@ -441,7 +558,9 @@ export const ThreeDsTab: React.FC = () => {
                 <button
                   type="button"
                   disabled={isRunning}
-                  onClick={() => singleInputRef.current?.click()}
+                  onClick={() =>
+                    nativeAndroid ? void handleNativeBrowseSingle() : singleInputRef.current?.click()
+                  }
                   className="m3-outlined-btn"
                 >
                   <FolderOpen className="h-4 w-4" />
@@ -465,7 +584,7 @@ export const ThreeDsTab: React.FC = () => {
 
               {!singleRunning && singleResult && (
                 <div className="space-y-2 text-center">
-                  {singleResult.res.alreadyDecrypted ? (
+                  {singleResult.alreadyDecrypted ? (
                     <p className="text-sm font-medium" style={{ color: 'var(--md-success)' }}>
                       {t('alreadyDecryptedMessage')}
                     </p>
@@ -474,23 +593,28 @@ export const ThreeDsTab: React.FC = () => {
                       <p className="text-sm font-medium tabular-nums" style={{ color: 'var(--md-success)' }}>
                         {t('doneInSeconds', { seconds: singleResult.durationSec })}
                       </p>
-                      {(singleResult.res.trimmedBytes ?? 0) > 0 && (
+                      {singleResult.savedPath && (
+                        <p className="text-xs" style={{ color: 'var(--md-on-surface-variant)' }}>
+                          {t('chdSavedNative', { path: singleResult.savedPath })}
+                        </p>
+                      )}
+                      {(singleResult.trimmedBytes ?? 0) > 0 && (
                         <p className="text-xs tabular-nums" style={{ color: 'var(--md-on-surface-variant)' }}>
                           {t('trimMessage', {
-                            saved: singleResult.res.trimmedBytes!.toLocaleString(locale),
+                            saved: singleResult.trimmedBytes!.toLocaleString(locale),
                           })}
                         </p>
                       )}
-                      {singleResult.res.outputBlob && singleResult.res.outputName && (
+                      {singleResult.outputBlob && singleResult.outputName && (
                         <button
                           type="button"
                           onClick={() =>
-                            downloadBlob(singleResult.res.outputBlob!, singleResult.res.outputName!)
+                            void downloadBlobAsync(singleResult.outputBlob!, singleResult.outputName!)
                           }
                           className="m3-outlined-btn mt-1"
                         >
                           <Download className="h-4 w-4" />
-                          {t('btnDownload')} ({singleResult.res.outputName})
+                          {t('btnDownload')} ({singleResult.outputName})
                         </button>
                       )}
                     </>
@@ -509,7 +633,7 @@ export const ThreeDsTab: React.FC = () => {
                 >
                   {t('btnCancel')}
                 </button>
-              ) : selectedFile && isCiaFile(selectedFile.name) ? (
+              ) : selectedSource && isCiaFile(selectedSource.name) ? (
                 <button
                   type="button"
                   onClick={() => runSingle('to3ds')}
@@ -521,7 +645,7 @@ export const ThreeDsTab: React.FC = () => {
                 <>
                   <button
                     type="button"
-                    disabled={!selectedFile || !parsedKeys}
+                    disabled={!selectedSource || !parsedKeys}
                     onClick={() => runSingle('decrypt')}
                     className="m3-filled-btn whitespace-nowrap"
                   >
@@ -529,7 +653,7 @@ export const ThreeDsTab: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    disabled={!selectedFile || !parsedKeys}
+                    disabled={!selectedSource || !parsedKeys}
                     onClick={() => runSingle('encrypt')}
                     className="m3-filled-btn whitespace-nowrap"
                   >
@@ -537,7 +661,7 @@ export const ThreeDsTab: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    disabled={!selectedFile || !is3dsFile(selectedFile.name)}
+                    disabled={!selectedSource || !is3dsFile(selectedSource.name)}
                     onClick={() => runSingle('toCia')}
                     className="m3-outlined-btn whitespace-nowrap"
                   >
@@ -557,7 +681,7 @@ export const ThreeDsTab: React.FC = () => {
                 multiple
                 className="hidden"
                 onChange={(e) => {
-                  if (e.target.files) addBatchFiles(Array.from(e.target.files));
+                  if (e.target.files) addBatchSources(Array.from(e.target.files).map(toWebSource));
                   e.target.value = '';
                 }}
               />
@@ -568,28 +692,32 @@ export const ThreeDsTab: React.FC = () => {
                 webkitdirectory=""
                 className="hidden"
                 onChange={(e) => {
-                  if (e.target.files) addBatchFiles(Array.from(e.target.files));
+                  if (e.target.files) addBatchSources(Array.from(e.target.files).map(toWebSource));
                   e.target.value = '';
                 }}
               />
               <button
                 type="button"
                 disabled={isRunning}
-                onClick={() => batchInputRef.current?.click()}
+                onClick={() =>
+                  nativeAndroid ? void handleNativeBrowseBatch() : batchInputRef.current?.click()
+                }
                 className="m3-filled-btn"
               >
                 <FolderOpen className="h-4 w-4" />
                 {t('btnBrowse')}
               </button>
-              <button
-                type="button"
-                disabled={isRunning}
-                onClick={() => folderInputRef.current?.click()}
-                className="m3-filled-btn"
-              >
-                <Library className="h-4 w-4" />
-                {t('btnBrowseFolder')}
-              </button>
+              {!nativeAndroid && (
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() => folderInputRef.current?.click()}
+                  className="m3-filled-btn"
+                >
+                  <Library className="h-4 w-4" />
+                  {t('btnBrowseFolder')}
+                </button>
+              )}
               <button
                 type="button"
                 disabled={isRunning || batchItems.length === 0}
@@ -643,7 +771,7 @@ export const ThreeDsTab: React.FC = () => {
                   {batchItems.map((item, idx) => (
                     <div key={item.id} className="flex items-center justify-between gap-3 px-3 py-2.5">
                       <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-medium">{item.file.name}</p>
+                        <p className="truncate text-sm font-medium">{item.source.name}</p>
                         {item.status === 'failure' && (
                           <p className="text-xs" style={{ color: 'var(--md-error)' }}>
                             {item.error || t('statusError')}
@@ -667,6 +795,7 @@ export const ThreeDsTab: React.FC = () => {
                                   item.durationSec
                                     ? t('doneInSeconds', { seconds: item.durationSec })
                                     : null,
+                                  item.savedPath ? item.savedPath : null,
                                 ]
                                   .filter(Boolean)
                                   .join(' · ')}
@@ -679,7 +808,7 @@ export const ThreeDsTab: React.FC = () => {
                           {item.resultBlob && item.resultName && (
                             <button
                               type="button"
-                              onClick={() => downloadBlob(item.resultBlob!, item.resultName!)}
+                              onClick={() => void downloadBlobAsync(item.resultBlob!, item.resultName!)}
                               className="glass-press flex min-h-[38px] min-w-[38px] items-center justify-center rounded-full hover:bg-white/10 cursor-pointer"
                               title={t('btnDownload')}
                             >
@@ -732,8 +861,8 @@ export const ThreeDsTab: React.FC = () => {
                 </button>
               ) : (
                 <>
-                  {(!batchItems.some((i) => isCiaFile(i.file.name)) ||
-                    batchItems.some((i) => is3dsFile(i.file.name))) && (
+                  {(!batchItems.some((i) => isCiaFile(i.source.name)) ||
+                    batchItems.some((i) => is3dsFile(i.source.name))) && (
                     <>
                       <button
                         type="button"
@@ -761,7 +890,7 @@ export const ThreeDsTab: React.FC = () => {
                       </button>
                     </>
                   )}
-                  {batchItems.some((i) => isCiaFile(i.file.name)) && (
+                  {batchItems.some((i) => isCiaFile(i.source.name)) && (
                     <button
                       type="button"
                       disabled={batchItems.length === 0}

@@ -28,7 +28,7 @@ import {
   SwitchContainerEntry,
   validateProdKeys,
 } from '../engines/switchTools';
-import { downloadBlob, formatBytes, getExtension } from '../utils/format';
+import { downloadBlobAsync, formatBytes, getExtension } from '../utils/format';
 
 type SwitchAction = 'merge' | 'toFolder' | 'fromFolder' | 'unmerge' | 'compress' | 'decompress';
 
@@ -253,9 +253,9 @@ export const SwitchTab: React.FC = () => {
         (message, fraction) => setProgress({ message, fraction }),
         ctrl.signal,
       );
+      const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
       const dur = ((performance.now() - start) / 1000).toFixed(2);
-      downloadBlob(res.outputBlob, res.outputName);
-      showSaved(res.outputName, res.outputBlob, `${dur}s · ${res.memberCount} files`);
+      showSaved(saved.savedPath || res.outputName, res.outputBlob, `${dur}s · ${res.memberCount} files`);
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
         showError(err instanceof Error ? err.message : String(err));
@@ -289,10 +289,10 @@ export const SwitchTab: React.FC = () => {
           }),
         ctrl.signal,
       );
+      const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
       const dur = ((performance.now() - start) / 1000).toFixed(2);
-      downloadBlob(res.outputBlob, res.outputName);
       showSaved(
-        res.outputName,
+        saved.savedPath || res.outputName,
         res.outputBlob,
         `${dur}s · ${res.entryCount} files${res.appliedUpdate ? ' · Update applied' : ''}`,
       );
@@ -335,8 +335,12 @@ export const SwitchTab: React.FC = () => {
           ctrl.signal,
           keysText ?? undefined,
         );
-        downloadBlob(res.outputBlob, res.outputName);
-        lastOut = { blob: res.outputBlob, name: res.outputName, count: res.entryCount };
+        const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
+        lastOut = {
+          blob: res.outputBlob,
+          name: saved.savedPath || res.outputName,
+          count: res.entryCount,
+        };
         ok++;
       }
       if (!ctrl.signal.aborted && ok > 0) {

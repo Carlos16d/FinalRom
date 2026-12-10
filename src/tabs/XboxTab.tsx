@@ -17,7 +17,7 @@ import {
   XdvdfsListing,
 } from '../engines/xdvdfs';
 import {
-  downloadBlob,
+  downloadBlobAsync,
   formatBytes,
   formatDuration,
   getExtension,
@@ -176,17 +176,17 @@ export const XboxTab: React.FC = () => {
           const item = images[i];
           const { zipBlob } = await extractXdvdfsToZip(item.file, updateEta, ctrl.signal);
           const outName = `${getStem(item.file.name)}.zip`;
-          downloadBlob(zipBlob, outName);
+          const saved = await downloadBlobAsync(zipBlob, outName);
           lastBlob = zipBlob;
-          lastOutName = outName;
+          lastOutName = saved.savedPath || outName;
           ok++;
         } else {
           const folder = folders[i];
           const blob = await packFolderToXiso(folder.files, updateEta, ctrl.signal);
           const outName = `${folder.name}.iso`;
-          downloadBlob(blob, outName);
+          const saved = await downloadBlobAsync(blob, outName);
           lastBlob = blob;
-          lastOutName = outName;
+          lastOutName = saved.savedPath || outName;
           ok++;
         }
       } catch (err) {

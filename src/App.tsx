@@ -11,6 +11,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { AppProvider, useApp } from './components/AppContext';
+import { AndroidStorageBanner } from './components/AndroidStorageBanner';
 import { ThreeDsTab } from './tabs/ThreeDsTab';
 import { PatcherTab } from './tabs/PatcherTab';
 import { ChdTab } from './tabs/ChdTab';
@@ -157,20 +158,23 @@ const FinalRomShell: React.FC = () => {
 
         {/* Centered Workspace Column (kept mounted to preserve ROM queues) */}
         <main className="flex min-h-0 flex-1 justify-center overflow-y-auto">
-          <div className="h-full w-full max-w-4xl">
-            <div className={activeTab === '3ds' ? 'h-full tab-panel-animate' : 'hidden'}>
+          <div className="h-full w-full max-w-4xl flex flex-col">
+            <div className="px-4 pt-3 empty:hidden">
+              <AndroidStorageBanner />
+            </div>
+            <div className={activeTab === '3ds' ? 'flex-1 min-h-0 tab-panel-animate' : 'hidden'}>
               <ThreeDsTab />
             </div>
-            <div className={activeTab === 'patcher' ? 'h-full tab-panel-animate' : 'hidden'}>
+            <div className={activeTab === 'patcher' ? 'flex-1 min-h-0 tab-panel-animate' : 'hidden'}>
               <PatcherTab />
             </div>
-            <div className={activeTab === 'chd' ? 'h-full tab-panel-animate' : 'hidden'}>
+            <div className={activeTab === 'chd' ? 'flex-1 min-h-0 tab-panel-animate' : 'hidden'}>
               <ChdTab />
             </div>
-            <div className={activeTab === 'xbox' ? 'h-full tab-panel-animate' : 'hidden'}>
+            <div className={activeTab === 'xbox' ? 'flex-1 min-h-0 tab-panel-animate' : 'hidden'}>
               <XboxTab />
             </div>
-            <div className={activeTab === 'switch' ? 'h-full tab-panel-animate' : 'hidden'}>
+            <div className={activeTab === 'switch' ? 'flex-1 min-h-0 tab-panel-animate' : 'hidden'}>
               <SwitchTab />
             </div>
           </div>
