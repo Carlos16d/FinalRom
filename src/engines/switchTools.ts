@@ -50,6 +50,26 @@ export interface SwitchFolderPackResult {
   mode: 'exefs-romfs' | 'pfs0';
 }
 
+export type SwitchSplitTarget = 'all' | 'base' | 'update' | 'dlc';
+
+export interface SwitchSplitOutputItem {
+  outputBlob: Blob;
+  outputName: string;
+  kind: 'base' | 'update' | 'dlc';
+  titleIdHex: string;
+  version: number;
+  memberCount: number;
+}
+
+export interface SwitchSplitResult {
+  outputs: SwitchSplitOutputItem[];
+  totalMembers: number;
+}
+
+function readU16LE(b: Uint8Array, off: number): number {
+  return (b[off] | (b[off + 1] << 8)) & 0xffff;
+}
+
 function readU32LE(b: Uint8Array, off: number): number {
   return (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0;
 }
@@ -302,10 +322,11 @@ interface NcaSectionInfo {
   upperNonce8: Uint8Array;
 }
 
-interface ParsedProgramNca {
+interface ParsedNcaInfo {
   file: File;
   ncaFileStart: number;
   ncaSize: number;
+  contentType: number;
   titleIdHex: string;
   rawCtrKey: Uint8Array | null;
   ctrKey: CryptoKey | null;
@@ -368,21 +389,21 @@ function parseNcaSection(header: Uint8Array, i: number): NcaSectionInfo | null {
   };
 }
 
-async function parseProgramNca(
+async function parseSwitchNca(
   file: File,
   ncaFileStart: number,
   ncaSize: number,
   prodKeys: ProdKeysMap,
   headerKey: Uint8Array,
   ticketMap: Map<string, Uint8Array>,
-): Promise<ParsedProgramNca | null> {
+): Promise<ParsedNcaInfo | null> {
   if (ncaSize < 0xc00) return null;
   const rawHeader = new Uint8Array(
     await file.slice(ncaFileStart, ncaFileStart + 0xc00).arrayBuffer(),
   );
   const header = decryptNcaHeader(rawHeader, headerKey);
   const contentType = header[0x205];
-  if (contentType !== 0) return null; // Only Program NCAs hold ExeFS + RomFS
+  if (contentType !== 0 && contentType !== 2) return null; // Program (0) or Control (2) NCAs
 
   const kaekIndex = header[0x207];
   const titleIdHex = readU64LEBigInt(header, 0x210).toString(16).padStart(16, '0');
@@ -428,6 +449,7 @@ async function parseProgramNca(
     file,
     ncaFileStart,
     ncaSize,
+    contentType,
     titleIdHex,
     rawCtrKey: needsCrypto ? rawCtrKey : null,
     ctrKey,
@@ -438,7 +460,7 @@ async function parseProgramNca(
 }
 
 async function readNcaSectionSlice(
-  nca: ParsedProgramNca,
+  nca: ParsedNcaInfo,
   sec: NcaSectionInfo,
   relOffsetInSec: number,
   length: number,
@@ -478,7 +500,7 @@ interface BktrBucket<T> {
 }
 
 async function parseBktrIndirectBuckets(
-  nca: ParsedProgramNca,
+  nca: ParsedNcaInfo,
   sec: NcaSectionInfo,
 ): Promise<BktrBucket<IndirectBucketEntry>[]> {
   if (sec.indirectSize < 0x4000) return [];
@@ -509,7 +531,7 @@ async function parseBktrIndirectBuckets(
 }
 
 async function parseBktrAesCtrExBuckets(
-  nca: ParsedProgramNca,
+  nca: ParsedNcaInfo,
   sec: NcaSectionInfo,
 ): Promise<BktrBucket<AesCtrExBucketEntry>[]> {
   if (sec.aesCtrExSize < 0x4000) return [];
@@ -577,8 +599,8 @@ function findInBucketTree<T>(
 type RomfsRangeReader = (romfsOffset: number, length: number) => Promise<Uint8Array>;
 
 function createRomfsReader(
-  baseNca: ParsedProgramNca | null,
-  updateNca: ParsedProgramNca | null,
+  baseNca: ParsedNcaInfo | null,
+  updateNca: ParsedNcaInfo | null,
   indirectBuckets: BktrBucket<IndirectBucketEntry>[],
   ctrExBuckets: BktrBucket<AesCtrExBucketEntry>[],
 ): RomfsRangeReader {
@@ -776,8 +798,8 @@ function buildZipLfh(nameBytes: Uint8Array, size: number, crcVal: number, zip64:
 function resolveRomfsSegments(
   romfsOffset: number,
   length: number,
-  baseNca: ParsedProgramNca | null,
-  updateNca: ParsedProgramNca | null,
+  baseNca: ParsedNcaInfo | null,
+  updateNca: ParsedNcaInfo | null,
   indirectBuckets: BktrBucket<IndirectBucketEntry>[],
   ctrExBuckets: BktrBucket<AesCtrExBucketEntry>[],
 ): SegmentSliceSpec[] {
@@ -896,10 +918,11 @@ export async function extractSwitchExeFsRomFsZip(
     }
   }
 
-  const programNcas: ParsedProgramNca[] = [];
+  const programNcas: ParsedNcaInfo[] = [];
+  const controlNcas: ParsedNcaInfo[] = [];
   for (const ref of ncaRefs) {
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
-    const parsed = await parseProgramNca(
+    const parsed = await parseSwitchNca(
       ref.file,
       ref.offset,
       ref.size,
@@ -907,7 +930,9 @@ export async function extractSwitchExeFsRomFsZip(
       headerKey,
       ticketMap,
     );
-    if (parsed) programNcas.push(parsed);
+    if (!parsed) continue;
+    if (parsed.contentType === 0) programNcas.push(parsed);
+    else if (parsed.contentType === 2 && parsed.romfsSection) controlNcas.push(parsed);
   }
 
   if (programNcas.length === 0) {
@@ -1053,6 +1078,77 @@ export async function extractSwitchExeFsRomFsZip(
           ctrExBuckets,
         ),
       });
+    }
+  }
+
+  // 2b. Plan Control NCA entries (control.nacp + icon_*.dat) when extracting full folder
+  if (wantExefs && wantRomfs && controlNcas.length > 0) {
+    let ctrlNca = controlNcas[0];
+    if (updateNca) {
+      const fromUpdateFile = controlNcas.find((c) => c.file === updateNca.file);
+      ctrlNca = fromUpdateFile ?? controlNcas[controlNcas.length - 1];
+    }
+    const cSec = ctrlNca.romfsSection;
+    if (cSec) {
+      try {
+        const cRead = createRomfsReader(ctrlNca, null, [], []);
+        const cHdr = await cRead(0, 0x50);
+        const cDirOff = readU64LE(cHdr, 0x18);
+        const cDirSz = readU64LE(cHdr, 0x20);
+        const cFileOff = readU64LE(cHdr, 0x38);
+        const cFileSz = readU64LE(cHdr, 0x40);
+        const cDataOff = readU64LE(cHdr, 0x48);
+        const [cDirTbl, cFileTbl] = await Promise.all([
+          cRead(cDirOff, cDirSz),
+          cRead(cFileOff, cFileSz),
+        ]);
+        const utf8 = new TextDecoder('utf-8');
+        const walkCtrl = (dirOff: number, prefix: string) => {
+          let cur = dirOff;
+          while (cur !== 0xffffffff && cur + 0x18 <= cDirTbl.length) {
+            const nextSibling = readU32LE(cDirTbl, cur + 0x04);
+            const firstChild = readU32LE(cDirTbl, cur + 0x08);
+            const firstFile = readU32LE(cDirTbl, cur + 0x0c);
+            const nameSize = readU32LE(cDirTbl, cur + 0x14);
+            const dirName =
+              nameSize > 0 ? utf8.decode(cDirTbl.subarray(cur + 0x18, cur + 0x18 + nameSize)) : '';
+            const dirPath = prefix ? (dirName ? `${prefix}/${dirName}` : prefix) : dirName;
+
+            let fCur = firstFile;
+            while (fCur !== 0xffffffff && fCur + 0x20 <= cFileTbl.length) {
+              const fNext = readU32LE(cFileTbl, fCur + 0x04);
+              const fOff = readU64LE(cFileTbl, fCur + 0x08);
+              const fSz = readU64LE(cFileTbl, fCur + 0x10);
+              const fNameSize = readU32LE(cFileTbl, fCur + 0x1c);
+              const fName = utf8.decode(cFileTbl.subarray(fCur + 0x20, fCur + 0x20 + fNameSize));
+              const relPath = dirPath ? `${dirPath}/${fName}` : fName;
+              plannedEntries.push({
+                archivePath: `control/${relPath}`,
+                size: fSz,
+                segments:
+                  fSz > 0
+                    ? [
+                        {
+                          file: ctrlNca.file,
+                          ncaFileStart: ctrlNca.ncaFileStart,
+                          rawKey16: cSec.encryptionType === 1 ? null : ctrlNca.rawCtrKey,
+                          upperNonce8: cSec.upperNonce8,
+                          relInNca: cSec.startOffset + cSec.ivfcRelOffset + cDataOff + fOff,
+                          length: fSz,
+                        },
+                      ]
+                    : [],
+              });
+              fCur = fNext;
+            }
+            if (firstChild !== 0xffffffff) walkCtrl(firstChild, dirPath);
+            cur = dirOff === 0 ? 0xffffffff : nextSibling;
+          }
+        };
+        walkCtrl(0, '');
+      } catch {
+        // Ignore non-fatal Control NCA parsing failures
+      }
     }
   }
 
@@ -1536,7 +1632,13 @@ async function computeBlobSha256Blocks(
   return hashes;
 }
 
-function buildRomfsMetadata(romfsFiles: Array<{ relPath: string; file: File }>): {
+interface RomfsInputItem {
+  relPath: string;
+  size: number;
+  part: BlobPart;
+}
+
+function buildRomfsMetadata(romfsFiles: RomfsInputItem[]): {
   headerBuf: Uint8Array;
   fileParts: BlobPart[];
   tailMetaBuf: Uint8Array;
@@ -1557,7 +1659,6 @@ function buildRomfsMetadata(romfsFiles: Array<{ relPath: string; file: File }>):
     metaOffset: number;
     dataOffset: number;
     size: number;
-    file: File;
   }
 
   const enc = new TextEncoder();
@@ -1608,12 +1709,11 @@ function buildRomfsMetadata(romfsFiles: Array<{ relPath: string; file: File }>):
       parentDirIdx,
       metaOffset: 0,
       dataOffset: alignedOffset,
-      size: rf.file.size,
-      file: rf.file,
+      size: rf.size,
     });
     dirs[parentDirIdx].files.push(fIdx);
-    fileParts.push(rf.file);
-    dataCursor = alignedOffset + rf.file.size;
+    fileParts.push(rf.part);
+    dataCursor = alignedOffset + rf.size;
   }
 
   const dataEndAligned = alignUp(dataCursor, 4);
@@ -1855,6 +1955,132 @@ async function buildSmallPfs0NcaBlob(
   return new Blob(ncaParts);
 }
 
+function cleanSwitchTitleForNacp(raw: string): string {
+  let cleaned = (raw || '').trim();
+  let prev: string;
+  do {
+    prev = cleaned;
+    cleaned = cleaned
+      .replace(/(?:\s*\[[^\]]+\])+$/i, '')
+      .replace(/(?:_(?:merged|folder|split|out))+$/i, '')
+      .trim();
+  } while (cleaned !== prev);
+  return cleaned || 'Switch Title';
+}
+
+async function buildSmallRomfsNcaBlob(
+  contentType: number,
+  titleId: bigint,
+  entries: Array<{ name: string; data: Uint8Array }>,
+  headerKey?: Uint8Array,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const IVFC_BLOCK = 0x4000;
+  const { headerBuf, fileParts, tailMetaBuf, totalRomfsSize } = buildRomfsMetadata(
+    entries.map((e) => ({
+      relPath: e.name,
+      size: e.data.length,
+      part:
+        e.data.byteOffset === 0 && e.data.byteLength === e.data.buffer.byteLength
+          ? (e.data.buffer as ArrayBuffer)
+          : (e.data.slice().buffer as ArrayBuffer),
+    })),
+  );
+
+  const lvl5RawParts: BlobPart[] = [
+    headerBuf.buffer as ArrayBuffer,
+    ...fileParts,
+    tailMetaBuf.buffer as ArrayBuffer,
+  ];
+  const lvl5PaddedSize = alignUp(totalRomfsSize, IVFC_BLOCK);
+  if (lvl5PaddedSize > totalRomfsSize) {
+    lvl5RawParts.push(new Uint8Array(lvl5PaddedSize - totalRomfsSize).buffer);
+  }
+
+  const lvl4Hashes = await computeBlobSha256Blocks(
+    lvl5RawParts,
+    totalRomfsSize,
+    IVFC_BLOCK,
+    undefined,
+    signal,
+    true,
+  );
+  const padLevel = (raw: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(Math.max(IVFC_BLOCK, alignUp(raw.length, IVFC_BLOCK)));
+    out.set(raw);
+    return out;
+  };
+  const hashLevel = async (raw: Uint8Array): Promise<Uint8Array> => {
+    const count = Math.ceil(raw.length / IVFC_BLOCK);
+    const out = new Uint8Array(count * 32);
+    for (let i = 0; i < count; i++) {
+      const s = raw.subarray(i * IVFC_BLOCK, Math.min(raw.length, (i + 1) * IVFC_BLOCK));
+      const d =
+        s.length === IVFC_BLOCK
+          ? await sha256Bytes(s)
+          : await sha256Bytes((() => { const z = new Uint8Array(IVFC_BLOCK); z.set(s); return z; })());
+      out.set(d, i * 32);
+    }
+    return out;
+  };
+
+  const lvl4Padded = padLevel(lvl4Hashes);
+  const lvl3Padded = padLevel(await hashLevel(lvl4Padded));
+  const lvl2Padded = padLevel(await hashLevel(lvl3Padded));
+  const lvl1Padded = padLevel(await hashLevel(lvl2Padded));
+  const lvl0Padded = padLevel(await hashLevel(lvl1Padded));
+  const masterHash = await sha256Bytes(lvl0Padded);
+  const levels = [lvl0Padded, lvl1Padded, lvl2Padded, lvl3Padded, lvl4Padded];
+
+  let logOff = 0;
+  for (const lv of levels) logOff += lv.length;
+  const totalSecLen = alignUp(logOff + lvl5PaddedSize, 0x200);
+  const ncaSize = 0xc00 + totalSecLen;
+
+  const plainHdr = buildNca3BaseHeader(contentType, titleId, ncaSize);
+  writeU32LE(plainHdr, 0x240, 0xc00 / 0x200);
+  writeU32LE(plainHdr, 0x244, ncaSize / 0x200);
+  writeU32LE(plainHdr, 0x248, 1);
+
+  const fsHdr = plainHdr.subarray(0x400, 0x600);
+  writeU16LE(fsHdr, 0x00, 2);
+  fsHdr[0x02] = 0; // RomFS
+  fsHdr[0x03] = 3; // HierarchicalIntegrity
+  fsHdr[0x04] = 1; // None
+  fsHdr[0x08] = 0x49; fsHdr[0x09] = 0x56; fsHdr[0x0a] = 0x46; fsHdr[0x0b] = 0x43; // IVFC
+  writeU32LE(fsHdr, 0x0c, 0x20000);
+  writeU32LE(fsHdr, 0x10, 0x20);
+  writeU32LE(fsHdr, 0x14, 7);
+
+  let curOff = 0;
+  for (let l = 0; l < levels.length; l++) {
+    const lvlOff = 0x18 + l * 0x18;
+    writeU64LE(fsHdr, lvlOff, curOff);
+    writeU64LE(fsHdr, lvlOff + 8, levels[l].length);
+    writeU32LE(fsHdr, lvlOff + 16, 14);
+    curOff += levels[l].length;
+  }
+  const lvl5HdrOff = 0x18 + 5 * 0x18;
+  writeU64LE(fsHdr, lvl5HdrOff, curOff);
+  writeU64LE(fsHdr, lvl5HdrOff + 8, totalRomfsSize);
+  writeU32LE(fsHdr, lvl5HdrOff + 16, 14);
+  fsHdr.set(masterHash, 0xc0);
+  await populateNca3SectionHashes(plainHdr);
+
+  const finalHdr =
+    headerKey && headerKey.length >= 32
+      ? encryptNca3Header(plainHdr, headerKey)
+      : plainHdr;
+  const trailLen = totalSecLen - (logOff + lvl5PaddedSize);
+  const parts: BlobPart[] = [
+    finalHdr.buffer as ArrayBuffer,
+    ...levels.map((lv) => lv.buffer as ArrayBuffer),
+    ...lvl5RawParts,
+  ];
+  if (trailLen > 0) parts.push(new Uint8Array(trailLen).buffer);
+  return new Blob(parts);
+}
+
 export async function packFolderToNsp(
   files: File[],
   folderName: string,
@@ -1993,7 +2219,9 @@ export async function packFolderToNsp(
   if (romfsFiles.length > 0) {
     onProgress?.('Indexing RomFS & computing IVFC hashes...', 0.25);
     romfsFiles.sort((a, b) => a.relPath.localeCompare(b.relPath));
-    const { headerBuf, fileParts, tailMetaBuf, totalRomfsSize } = buildRomfsMetadata(romfsFiles);
+    const { headerBuf, fileParts, tailMetaBuf, totalRomfsSize } = buildRomfsMetadata(
+      romfsFiles.map((rf) => ({ relPath: rf.relPath, size: rf.file.size, part: rf.file })),
+    );
 
     const IVFC_BLOCK = 0x4000;
     const lvl5RawParts: BlobPart[] = [
@@ -2128,9 +2356,12 @@ export async function packFolderToNsp(
     ctrlEntries.push({ name: cname, data: bytes });
   }
   if (!hasNacp) {
-    ctrlEntries.unshift({ name: 'control.nacp', data: buildSynthesizedNacp(rawStem, titleId) });
+    ctrlEntries.unshift({
+      name: 'control.nacp',
+      data: buildSynthesizedNacp(cleanSwitchTitleForNacp(rawStem), titleId),
+    });
   }
-  const ctrlNcaBlob = await buildSmallPfs0NcaBlob(2, titleId, ctrlEntries, headerKey, signal);
+  const ctrlNcaBlob = await buildSmallRomfsNcaBlob(2, titleId, ctrlEntries, headerKey, signal);
   const ctrlFullHash = await sha256Blob(ctrlNcaBlob, signal);
   const ctrlIdBytes = ctrlFullHash.subarray(0, 16);
   const ctrlNcaName = `${bytesToHex(ctrlIdBytes)}.nca`;
@@ -2195,6 +2426,324 @@ export async function packFolderToNsp(
     totalBytes: outputBlob.size,
     mode: 'exefs-romfs',
   };
+}
+
+function classifyCnmtKind(rawMetaType: number, titleId: bigint): 'base' | 'update' | 'dlc' {
+  if (rawMetaType === 0x80) return 'base';
+  if (rawMetaType === 0x81) return 'update';
+  if (rawMetaType === 0x82) return 'dlc';
+  const low = titleId & 0xfffn;
+  if (low === 0n) return 'base';
+  if (low === 0x800n) return 'update';
+  return 'dlc';
+}
+
+function extractTitleFromNacpBytes(nacp: Uint8Array): string {
+  const dec = new TextDecoder('utf-8');
+  for (let lang = 0; lang < 16 && lang * 0x300 + 0x200 <= nacp.length; lang++) {
+    const base = lang * 0x300;
+    let end = base;
+    while (end < base + 0x200 && nacp[end] !== 0) end++;
+    if (end > base) {
+      const s = dec.decode(nacp.subarray(base, end)).trim();
+      if (s) return s;
+    }
+  }
+  return '';
+}
+
+function sanitizeSafeName(name: string): string {
+  return (name || 'switch-game').replace(/[\\/:*?"<>|]/g, '_').trim() || 'switch-game';
+}
+
+export async function splitSwitchPackage(
+  file: File,
+  prodKeysText: string,
+  splitTarget: SwitchSplitTarget = 'all',
+  onProgress?: (msg: string, fraction: number) => void,
+  signal?: AbortSignal,
+): Promise<SwitchSplitResult> {
+  if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+  const prodKeys = prodKeysText ? parseProdKeysMap(prodKeysText) : new Map<string, Uint8Array>();
+  const headerKey = prodKeys.get('header_key');
+
+  onProgress?.('Scanning NSP entries...', 0.05);
+  const entries = await readPfs0Entries(file);
+
+  const entryByLowerName = new Map<string, SwitchContainerEntry>();
+  const tikByRights = new Map<string, SwitchContainerEntry>();
+  const rightsByTikStem = new Map<string, string>();
+  const certByStem = new Map<string, SwitchContainerEntry>();
+  const ncaEntries: SwitchContainerEntry[] = [];
+
+  for (const e of entries) {
+    const lower = e.name.toLowerCase();
+    entryByLowerName.set(lower, e);
+    if (lower.endsWith('.tik') && e.size >= 0x2c0) {
+      const tik = new Uint8Array(await file.slice(e.offset, e.offset + 0x2c0).arrayBuffer());
+      const rightsHex = bytesToHex(tik.subarray(0x2a0, 0x2b0));
+      tikByRights.set(rightsHex, e);
+      rightsByTikStem.set(lower.slice(0, -4), rightsHex);
+    } else if (lower.endsWith('.cert')) {
+      certByStem.set(lower.slice(0, -5), e);
+    } else if (lower.endsWith('.nca') && e.size >= 0xc00) {
+      ncaEntries.push(e);
+    }
+  }
+
+  interface SplitNcaMeta {
+    entry: SwitchContainerEntry;
+    decHdr: Uint8Array;
+    contentType: number;
+    titleId: bigint;
+    kaekIdx: number;
+    mKeyIdx: number;
+    rightsHex: string | null;
+  }
+
+  const ncaByLowerName = new Map<string, SplitNcaMeta>();
+  const metaNcas: SplitNcaMeta[] = [];
+  const ctrlNcas: SplitNcaMeta[] = [];
+
+  for (const e of ncaEntries) {
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    const rawHdr = new Uint8Array(await file.slice(e.offset, e.offset + 0xc00).arrayBuffer());
+    const plainMagic = String.fromCharCode(rawHdr[0x200], rawHdr[0x201], rawHdr[0x202], rawHdr[0x203]);
+    let decHdr: Uint8Array;
+    if (plainMagic === 'NCA3' || plainMagic === 'NCA2') {
+      decHdr = rawHdr;
+    } else {
+      if (!headerKey || headerKey.length < 32) {
+        throw new Error('prod.keys (header_key) is required to split encrypted .nsp packages.');
+      }
+      decHdr = decryptNcaHeader(rawHdr, headerKey);
+    }
+    const contentType = decHdr[0x205];
+    const titleId = readU64LEBigInt(decHdr, 0x210);
+    const kaekIdx = decHdr[0x207];
+    const mKeyIdx = Math.max(0, Math.max(decHdr[0x206], decHdr[0x220]) - 1);
+    const rightsSlice = decHdr.subarray(0x230, 0x240);
+    const rightsHex = rightsSlice.some((b) => b !== 0) ? bytesToHex(rightsSlice) : null;
+    const meta: SplitNcaMeta = { entry: e, decHdr, contentType, titleId, kaekIdx, mKeyIdx, rightsHex };
+    ncaByLowerName.set(e.name.toLowerCase(), meta);
+    if (contentType === 1 || e.name.toLowerCase().endsWith('.cnmt.nca')) metaNcas.push(meta);
+    else if (contentType === 2) ctrlNcas.push(meta);
+  }
+
+  const getNcaCtrKey = async (meta: SplitNcaMeta, encType: number): Promise<CryptoKey | null> => {
+    if (encType === 1) return null;
+    if (meta.rightsHex) {
+      const tikE = tikByRights.get(meta.rightsHex);
+      if (!tikE) throw new Error(`Missing .tik for rights ID ${meta.rightsHex}`);
+      const tik = new Uint8Array(await file.slice(tikE.offset, tikE.offset + 0x2c0).arrayBuffer());
+      const rawKey = aes128DecryptBlock(deriveTitleKek(prodKeys, meta.mKeyIdx), tik.subarray(0x180, 0x190));
+      return importAesCtrKey(rawKey);
+    }
+    const kaek = deriveKeyAreaKey(prodKeys, meta.kaekIdx, meta.mKeyIdx);
+    const rawKey = aes128DecryptBlock(kaek, meta.decHdr.subarray(0x320, 0x330));
+    return importAesCtrKey(rawKey);
+  };
+
+  let detectedTitle = '';
+  for (const ctrl of ctrlNcas) {
+    try {
+      let rSec: NcaSectionInfo | null = null;
+      for (let s = 0; s < 4; s++) {
+        const sec = parseNcaSection(ctrl.decHdr, s);
+        if (sec && sec.fsType === 0 && sec.hashType === 3) { rSec = sec; break; }
+      }
+      if (!rSec) continue;
+      const ctrKey = await getNcaCtrKey(ctrl, rSec.encryptionType);
+      const romBase = rSec.startOffset + rSec.ivfcRelOffset;
+      const readRange = async (off: number, len: number) =>
+        ctrKey
+          ? decryptNcaCtrRange(file, ctrl.entry.offset, ctrKey, rSec!.upperNonce8, romBase + off, len)
+          : new Uint8Array(await file.slice(ctrl.entry.offset + romBase + off, ctrl.entry.offset + romBase + off + len).arrayBuffer());
+      const rHdr = await readRange(0, 0x50);
+      const dOff = readU64LE(rHdr, 0x18);
+      const dSz = readU64LE(rHdr, 0x20);
+      const fOff = readU64LE(rHdr, 0x38);
+      const fSz = readU64LE(rHdr, 0x40);
+      const dStart = readU64LE(rHdr, 0x48);
+      const [dTbl, fTbl] = await Promise.all([readRange(dOff, dSz), readRange(fOff, fSz)]);
+      const utf8 = new TextDecoder('utf-8');
+      const walk = async (dirOff: number) => {
+        let cur = dirOff;
+        while (cur !== 0xffffffff && cur + 0x18 <= dTbl.length) {
+          const firstChild = readU32LE(dTbl, cur + 0x08);
+          const firstFile = readU32LE(dTbl, cur + 0x0c);
+          let fCur = firstFile;
+          while (fCur !== 0xffffffff && fCur + 0x20 <= fTbl.length) {
+            const fNext = readU32LE(fTbl, fCur + 0x04);
+            const fDataOff = readU64LE(fTbl, fCur + 0x08);
+            const fDataSz = readU64LE(fTbl, fCur + 0x10);
+            const fNameSz = readU32LE(fTbl, fCur + 0x1c);
+            const fName = utf8.decode(fTbl.subarray(fCur + 0x20, fCur + 0x20 + fNameSz));
+            if (fName.toLowerCase() === 'control.nacp' && fDataSz >= 0x300) {
+              const nacp = await readRange(dStart + fDataOff, 0x300);
+              const cand = extractTitleFromNacpBytes(nacp);
+              if (cand) { detectedTitle = cand; return; }
+            }
+            fCur = fNext;
+          }
+          if (firstChild !== 0xffffffff) await walk(firstChild);
+          if (dirOff === 0) break;
+          cur = readU32LE(dTbl, cur + 0x04);
+        }
+      };
+      await walk(0);
+      if (detectedTitle) break;
+    } catch {
+      // Ignore optional title probe failure
+    }
+  }
+
+  const dot = file.name.lastIndexOf('.');
+  const stem = dot === -1 ? file.name : file.name.slice(0, dot);
+  const baseDisplayName = sanitizeSafeName(detectedTitle || cleanSwitchTitleForNacp(stem));
+  const usedNames = new Set<string>();
+  const allPackages: Array<{
+    kind: 'base' | 'update' | 'dlc';
+    titleIdHex: string;
+    version: number;
+    outputName: string;
+    members: SwitchContainerEntry[];
+  }> = [];
+
+  for (const meta of metaNcas) {
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    let pfsSec: NcaSectionInfo | null = null;
+    for (let s = 0; s < 4; s++) {
+      const sec = parseNcaSection(meta.decHdr, s);
+      if (sec && sec.fsType === 1 && sec.hashType === 2) { pfsSec = sec; break; }
+    }
+    if (!pfsSec) continue;
+
+    const ctrKey = await getNcaCtrKey(meta, pfsSec.encryptionType);
+    const pfsBase = pfsSec.startOffset + pfsSec.pfs0Offset;
+    const readPfsRange = async (off: number, len: number) =>
+      ctrKey
+        ? decryptNcaCtrRange(file, meta.entry.offset, ctrKey, pfsSec!.upperNonce8, pfsBase + off, len)
+        : new Uint8Array(await file.slice(meta.entry.offset + pfsBase + off, meta.entry.offset + pfsBase + off + len).arrayBuffer());
+
+    const pfsPrefix = await readPfsRange(0, 0x10);
+    if (String.fromCharCode(pfsPrefix[0], pfsPrefix[1], pfsPrefix[2], pfsPrefix[3]) !== 'PFS0') continue;
+
+    const fCount = readU32LE(pfsPrefix, 4);
+    const strSize = readU32LE(pfsPrefix, 8);
+    const tblSize = fCount * 0x18 + strSize;
+    const tbl = await readPfsRange(0x10, tblSize);
+    const strBytes = tbl.subarray(fCount * 0x18);
+    const dataBase = 0x10 + tblSize;
+
+    let cnmtBytes: Uint8Array | null = null;
+    for (let i = 0; i < fCount; i++) {
+      const fOff = readU64LE(tbl, i * 0x18);
+      const fSz = readU64LE(tbl, i * 0x18 + 8);
+      const nOff = readU32LE(tbl, i * 0x18 + 16);
+      const fn = readCString(strBytes, nOff);
+      if (fn.toLowerCase().endsWith('.cnmt') && fSz >= 0x20) {
+        cnmtBytes = await readPfsRange(dataBase + fOff, fSz);
+        break;
+      }
+    }
+    if (!cnmtBytes || cnmtBytes.length < 0x20) continue;
+
+    const tid = readU64LEBigInt(cnmtBytes, 0x00);
+    const version = readU32LE(cnmtBytes, 0x08);
+    const rawMetaType = cnmtBytes[0x0c];
+    const extSize = readU16LE(cnmtBytes, 0x0e);
+    const contentCount = readU16LE(cnmtBytes, 0x10);
+    const kind = classifyCnmtKind(rawMetaType, tid);
+
+    const groupMembers = new Map<string, SwitchContainerEntry>();
+    const groupRights = new Set<string>();
+    if (meta.rightsHex) groupRights.add(meta.rightsHex);
+
+    const tblOff = 0x20 + extSize;
+    for (let c = 0; c < contentCount; c++) {
+      const recOff = tblOff + c * 0x38;
+      if (recOff + 0x38 > cnmtBytes.length) break;
+      const contentId = bytesToHex(cnmtBytes.subarray(recOff + 0x20, recOff + 0x30));
+      const ncaKey = `${contentId}.nca`;
+      const ce = entryByLowerName.get(ncaKey);
+      if (ce) {
+        groupMembers.set(ce.name, ce);
+        const subMeta = ncaByLowerName.get(ncaKey);
+        if (subMeta?.rightsHex) groupRights.add(subMeta.rightsHex);
+      }
+    }
+    groupMembers.set(meta.entry.name, meta.entry);
+
+    const tidHexLower = tid.toString(16).padStart(16, '0');
+    for (const rHex of groupRights) {
+      const tikE = tikByRights.get(rHex);
+      if (tikE) {
+        groupMembers.set(tikE.name, tikE);
+        const tStem = tikE.name.toLowerCase().replace(/\.tik$/i, '');
+        const certE = certByStem.get(tStem) ?? certByStem.get(rHex);
+        if (certE) groupMembers.set(certE.name, certE);
+      }
+    }
+    for (const [tStem, rHex] of rightsByTikStem) {
+      if (tStem.startsWith(tidHexLower)) {
+        const tikE = tikByRights.get(rHex);
+        if (tikE && !groupMembers.has(tikE.name)) {
+          groupMembers.set(tikE.name, tikE);
+          const certE = certByStem.get(tStem);
+          if (certE) groupMembers.set(certE.name, certE);
+        }
+      }
+    }
+
+    const kindTag = kind === 'base' ? 'Base' : kind === 'update' ? 'Update' : 'DLC';
+    const tidUpper = tidHexLower.toUpperCase();
+    let outName = `${baseDisplayName} [${kindTag}][${tidUpper}][v${version}].nsp`;
+    let dedup = 2;
+    while (usedNames.has(outName.toLowerCase())) {
+      outName = `${baseDisplayName} [${kindTag}][${tidUpper}][v${version}]_${dedup}.nsp`;
+      dedup++;
+    }
+    usedNames.add(outName.toLowerCase());
+
+    allPackages.push({
+      kind,
+      titleIdHex: tidHexLower,
+      version,
+      outputName: outName,
+      members: Array.from(groupMembers.values()),
+    });
+  }
+
+  const selected = allPackages.filter((g) => splitTarget === 'all' || g.kind === splitTarget);
+  if (selected.length === 0) {
+    if (splitTarget === 'base') throw new Error('No Base game found inside this .nsp.');
+    if (splitTarget === 'update') throw new Error('No Update found inside this .nsp.');
+    if (splitTarget === 'dlc') throw new Error('No DLC found inside this .nsp.');
+    throw new Error('No valid ContentMeta (.cnmt.nca) packages found inside this .nsp.');
+  }
+
+  let totalMembers = 0;
+  const outputs: SwitchSplitOutputItem[] = selected.map((pkg, idx) => {
+    totalMembers += pkg.members.length;
+    onProgress?.(`Building ${pkg.outputName}`, 0.5 + ((idx + 1) / selected.length) * 0.5);
+    const hdr = buildAlignedPfs0Header(pkg.members.map((m) => ({ name: m.name, size: m.size })));
+    const parts: BlobPart[] = [
+      hdr.buffer as ArrayBuffer,
+      ...pkg.members.map((m) => file.slice(m.offset, m.offset + m.size)),
+    ];
+    return {
+      outputBlob: new Blob(parts, { type: 'application/octet-stream' }),
+      outputName: pkg.outputName,
+      kind: pkg.kind,
+      titleIdHex: pkg.titleIdHex,
+      version: pkg.version,
+      memberCount: pkg.members.length,
+    };
+  });
+
+  onProgress?.('Done', 1);
+  return { outputs, totalMembers };
 }
 
 export function validateProdKeys(text: string): { keyCount: number; hasHeaderKey: boolean } {

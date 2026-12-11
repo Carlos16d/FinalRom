@@ -833,8 +833,9 @@ public class MainActivity extends BridgeActivity {
                         );
                     } else if ("split".equals(action) || "unmerge".equals(action)) {
                         String stem = stripExt(names.get(0), "switch-game");
+                        String target = (extractTarget != null && !extractTarget.isEmpty()) ? extractTarget : "all";
                         resJson = FinalRomSwitchEngine.splitPackage(
-                            getApplicationContext(), uris.get(0), stem, cancelled, cb
+                            getApplicationContext(), uris.get(0), stem, keysText, target, cancelled, cb
                         );
                     } else {
                         emitDone(jobId, false, "", "", "{\"error\":\"Unknown Switch action\"}");

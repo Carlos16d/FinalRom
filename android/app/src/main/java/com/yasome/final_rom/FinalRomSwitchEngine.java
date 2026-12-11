@@ -32,6 +32,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -655,8 +656,46 @@ public final class FinalRomSwitchEngine {
     }
 
     // -----------------------------------------------------------------------
-    // Split / Unmerge (.nsp -> individual NCAs/tickets in source folder)
+    // Split / Unmerge (.nsp -> Base / Update / DLC .nsp files in source folder)
     // -----------------------------------------------------------------------
+
+    private static String classifyCnmtKind(int rawMetaType, long titleId) {
+        if (rawMetaType == 0x80) return "base";
+        if (rawMetaType == 0x81) return "update";
+        if (rawMetaType == 0x82) return "dlc";
+        long low = titleId & 0xfffL;
+        if (low == 0L) return "base";
+        if (low == 0x800L) return "update";
+        return "dlc";
+    }
+
+    private static String extractTitleFromNacpBytes(byte[] nacp) {
+        if (nacp == null || nacp.length < 0x300) return "";
+        for (int lang = 0; lang < 16 && lang * 0x300 + 0x200 <= nacp.length; lang++) {
+            int base = lang * 0x300;
+            int end = base;
+            while (end < base + 0x200 && nacp[end] != 0) end++;
+            if (end > base) {
+                String s = new String(nacp, base, end - base, StandardCharsets.UTF_8).trim();
+                if (!s.isEmpty()) return s;
+            }
+        }
+        return "";
+    }
+
+    private static String cleanSwitchTitleForNacp(String raw) {
+        if (raw == null) return "Switch Title";
+        String cleaned = raw.trim();
+        String prev;
+        do {
+            prev = cleaned;
+            cleaned = cleaned
+                .replaceAll("(?i)(?:\\s*\\[[^\\]]+\\])+$", "")
+                .replaceAll("(?i)(?:_(?:merged|folder|split|out))+$", "")
+                .trim();
+        } while (!cleaned.equals(prev));
+        return cleaned.isEmpty() ? "Switch Title" : cleaned;
+    }
 
     public static String splitPackage(
         Context ctx,
@@ -665,28 +704,363 @@ public final class FinalRomSwitchEngine {
         AtomicBoolean cancelled,
         ProgressCallback cb
     ) throws Exception {
+        return splitPackage(ctx, uri, folderStem, "", "all", cancelled, cb);
+    }
+
+    public static String splitPackage(
+        Context ctx,
+        Uri uri,
+        String folderStem,
+        String prodKeysText,
+        String splitTarget,
+        AtomicBoolean cancelled,
+        ProgressCallback cb
+    ) throws Exception {
+        String target = (splitTarget == null || splitTarget.trim().isEmpty())
+            ? "all"
+            : splitTarget.trim().toLowerCase(Locale.ROOT);
+        Map<String, byte[]> prodKeys = parseProdKeys(prodKeysText);
+        byte[] headerKey = prodKeys.get("header_key");
+
         ContentResolver resolver = ctx.getContentResolver();
         try (ParcelFileDescriptor pfd = resolver.openFileDescriptor(uri, "r");
              FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
              FileChannel inCh = fis.getChannel()) {
 
+            cb.onProgress(0.03, "Analisando pacotes dentro do .nsp…");
             List<ContainerEntry> entries = readPfs0Entries(inCh);
+
+            Map<String, ContainerEntry> entryByLowerName = new LinkedHashMap<>();
+            Map<String, ContainerEntry> tikByRights = new HashMap<>();
+            Map<String, String> rightsByTikStem = new HashMap<>();
+            Map<String, ContainerEntry> certByStem = new HashMap<>();
+            List<ContainerEntry> ncaEntries = new ArrayList<>();
+
+            for (ContainerEntry e : entries) {
+                String lower = e.name.toLowerCase(Locale.ROOT);
+                entryByLowerName.put(lower, e);
+                if (lower.endsWith(".tik") && e.size >= 0x2c0) {
+                    byte[] tik = readChannelSlice(inCh, e.offset, 0x2c0);
+                    String rightsHex = bytesToHex(tik, 0x2a0, 16);
+                    tikByRights.put(rightsHex, e);
+                    String stem = lower.substring(0, lower.length() - 4);
+                    rightsByTikStem.put(stem, rightsHex);
+                } else if (lower.endsWith(".cert")) {
+                    String stem = lower.substring(0, lower.length() - 5);
+                    certByStem.put(stem, e);
+                } else if (lower.endsWith(".nca") && e.size >= 0xc00) {
+                    ncaEntries.add(e);
+                }
+            }
+
+            final class SplitNcaMeta {
+                final ContainerEntry entry;
+                final byte[] decHdr;
+                final int contentType;
+                final long titleId;
+                final int kaekIdx;
+                final int mKeyIdx;
+                final String rightsHex;
+                SplitNcaMeta(ContainerEntry entry, byte[] decHdr, int ct, long tid, int kaek, int mk, String rHex) {
+                    this.entry = entry;
+                    this.decHdr = decHdr;
+                    this.contentType = ct;
+                    this.titleId = tid;
+                    this.kaekIdx = kaek;
+                    this.mKeyIdx = mk;
+                    this.rightsHex = rHex;
+                }
+            }
+
+            Map<String, SplitNcaMeta> ncaByLowerName = new HashMap<>();
+            List<SplitNcaMeta> metaNcas = new ArrayList<>();
+            List<SplitNcaMeta> ctrlNcas = new ArrayList<>();
+
+            for (ContainerEntry e : ncaEntries) {
+                if (cancelled.get()) throw new RuntimeException("Cancelled");
+                byte[] rawHdr = readChannelSlice(inCh, e.offset, 0xc00);
+                String plainMagic = new String(rawHdr, 0x200, 4, StandardCharsets.US_ASCII);
+                byte[] decHdr;
+                if ("NCA3".equals(plainMagic) || "NCA2".equals(plainMagic)) {
+                    decHdr = rawHdr;
+                } else {
+                    if (headerKey == null || headerKey.length < 32) {
+                        throw new IllegalArgumentException(
+                            "Arquivo prod.keys (com header_key) é necessário para separar este .nsp criptografado."
+                        );
+                    }
+                    decHdr = decryptNcaHeader(rawHdr, headerKey);
+                }
+                int ct = decHdr[0x205] & 0xff;
+                long tid = readU64LE(decHdr, 0x210);
+                int kaek = decHdr[0x207] & 0xff;
+                int mk = Math.max(0, Math.max(decHdr[0x206] & 0xff, decHdr[0x220] & 0xff) - 1);
+                boolean hasRights = false;
+                for (int r = 0x230; r < 0x240; r++) {
+                    if (decHdr[r] != 0) { hasRights = true; break; }
+                }
+                String rHex = hasRights ? bytesToHex(decHdr, 0x230, 16) : null;
+                SplitNcaMeta meta = new SplitNcaMeta(e, decHdr, ct, tid, kaek, mk, rHex);
+                ncaByLowerName.put(e.name.toLowerCase(Locale.ROOT), meta);
+                if (ct == 1 || e.name.toLowerCase(Locale.ROOT).endsWith(".cnmt.nca")) {
+                    metaNcas.add(meta);
+                } else if (ct == 2) {
+                    ctrlNcas.add(meta);
+                }
+            }
+
+            // Try extracting base game title from a Control NCA's control.nacp for clean .nsp names
+            String detectedTitle = "";
+            for (SplitNcaMeta ctrl : ctrlNcas) {
+                try {
+                    NcaSec rSec = null;
+                    for (int s = 0; s < 4; s++) {
+                        NcaSec sec = parseNcaSec(ctrl.decHdr, s);
+                        if (sec != null && sec.fsType == 0 && sec.hashType == 3) {
+                            rSec = sec;
+                            break;
+                        }
+                    }
+                    if (rSec == null) continue;
+                    byte[] rawKey = null;
+                    if (rSec.encType != 1) {
+                        if (ctrl.rightsHex != null) {
+                            ContainerEntry tikE = tikByRights.get(ctrl.rightsHex);
+                            if (tikE == null) continue;
+                            byte[] encTitleKey = Arrays.copyOfRange(readChannelSlice(inCh, tikE.offset, 0x2c0), 0x180, 0x190);
+                            rawKey = aesEcb(deriveTitleKek(prodKeys, ctrl.mKeyIdx), encTitleKey, Cipher.DECRYPT_MODE);
+                        } else {
+                            byte[] kaek = deriveKeyAreaKey(prodKeys, ctrl.kaekIdx, ctrl.mKeyIdx);
+                            rawKey = aesEcb(kaek, Arrays.copyOfRange(ctrl.decHdr, 0x320, 0x330), Cipher.DECRYPT_MODE);
+                        }
+                    }
+                    long romBase = rSec.startOffset + rSec.ivfcRelOffset;
+                    byte[] rHdr = rawKey == null
+                        ? readChannelSlice(inCh, ctrl.entry.offset + romBase, 0x50)
+                        : decryptNcaCtrRange(inCh, ctrl.entry.offset, rawKey, rSec.upperNonce8, romBase, 0x50, -1);
+                    long dOff = readU64LE(rHdr, 0x18);
+                    long dSz = readU64LE(rHdr, 0x20);
+                    long fOff = readU64LE(rHdr, 0x38);
+                    long fSz = readU64LE(rHdr, 0x40);
+                    long dStart = readU64LE(rHdr, 0x48);
+                    byte[] dTbl = rawKey == null
+                        ? readChannelSlice(inCh, ctrl.entry.offset + romBase + dOff, (int) dSz)
+                        : decryptNcaCtrRange(inCh, ctrl.entry.offset, rawKey, rSec.upperNonce8, romBase + dOff, (int) dSz, -1);
+                    byte[] fTbl = rawKey == null
+                        ? readChannelSlice(inCh, ctrl.entry.offset + romBase + fOff, (int) fSz)
+                        : decryptNcaCtrRange(inCh, ctrl.entry.offset, rawKey, rSec.upperNonce8, romBase + fOff, (int) fSz, -1);
+                    List<String> cPaths = new ArrayList<>();
+                    List<Long> cOffs = new ArrayList<>();
+                    List<Long> cSizes = new ArrayList<>();
+                    walkRomfsDirTyped(dTbl, fTbl, 0, "", dStart, cPaths, cOffs, cSizes);
+                    for (int idx = 0; idx < cPaths.size(); idx++) {
+                        if ("control.nacp".equalsIgnoreCase(cPaths.get(idx)) && cSizes.get(idx) >= 0x300) {
+                            byte[] nacpBytes = rawKey == null
+                                ? readChannelSlice(inCh, ctrl.entry.offset + romBase + cOffs.get(idx), 0x300)
+                                : decryptNcaCtrRange(inCh, ctrl.entry.offset, rawKey, rSec.upperNonce8, romBase + cOffs.get(idx), 0x300, -1);
+                            String cand = extractTitleFromNacpBytes(nacpBytes);
+                            if (!cand.isEmpty()) {
+                                detectedTitle = cand;
+                                break;
+                            }
+                        }
+                    }
+                    if (!detectedTitle.isEmpty()) break;
+                } catch (Exception ignored) {
+                }
+            }
+
+            final class SplitPackageSpec {
+                final String kind;
+                final long titleId;
+                final long version;
+                final String outName;
+                final List<ContainerEntry> members;
+                SplitPackageSpec(String k, long tid, long v, String out, List<ContainerEntry> m) {
+                    kind = k; titleId = tid; version = v; outName = out; members = m;
+                }
+            }
+
+            List<SplitPackageSpec> allGroups = new ArrayList<>();
+            String baseDisplayName = !detectedTitle.isEmpty()
+                ? FinalRomNativeOutput.sanitizeFilename(detectedTitle)
+                : FinalRomNativeOutput.sanitizeFilename(cleanSwitchTitleForNacp(folderStem));
+            Set<String> usedOutNames = new HashSet<>();
+
+            for (SplitNcaMeta meta : metaNcas) {
+                if (cancelled.get()) throw new RuntimeException("Cancelled");
+                NcaSec pfsSec = null;
+                for (int s = 0; s < 4; s++) {
+                    NcaSec sec = parseNcaSec(meta.decHdr, s);
+                    if (sec != null && sec.fsType == 1 && sec.hashType == 2) {
+                        pfsSec = sec;
+                        break;
+                    }
+                }
+                if (pfsSec == null) continue;
+
+                byte[] metaCtrKey = null;
+                if (pfsSec.encType != 1) {
+                    if (meta.rightsHex != null) {
+                        ContainerEntry tikE = tikByRights.get(meta.rightsHex);
+                        if (tikE == null) {
+                            throw new IllegalArgumentException("Missing .tik for " + meta.rightsHex);
+                        }
+                        byte[] encTitleKey = Arrays.copyOfRange(readChannelSlice(inCh, tikE.offset, 0x2c0), 0x180, 0x190);
+                        metaCtrKey = aesEcb(deriveTitleKek(prodKeys, meta.mKeyIdx), encTitleKey, Cipher.DECRYPT_MODE);
+                    } else {
+                        byte[] kaek = deriveKeyAreaKey(prodKeys, meta.kaekIdx, meta.mKeyIdx);
+                        metaCtrKey = aesEcb(kaek, Arrays.copyOfRange(meta.decHdr, 0x320, 0x330), Cipher.DECRYPT_MODE);
+                    }
+                }
+
+                long pfsBase = pfsSec.startOffset + pfsSec.pfs0Offset;
+                byte[] pfsPrefix = metaCtrKey == null
+                    ? readChannelSlice(inCh, meta.entry.offset + pfsBase, 0x10)
+                    : decryptNcaCtrRange(inCh, meta.entry.offset, metaCtrKey, pfsSec.upperNonce8, pfsBase, 0x10, -1);
+                if (!"PFS0".equals(new String(pfsPrefix, 0, 4, StandardCharsets.US_ASCII))) continue;
+
+                int fCount = (int) readU32LE(pfsPrefix, 4);
+                int strSize = (int) readU32LE(pfsPrefix, 8);
+                int tblSize = fCount * 0x18 + strSize;
+                byte[] pfsTbl = metaCtrKey == null
+                    ? readChannelSlice(inCh, meta.entry.offset + pfsBase + 0x10, tblSize)
+                    : decryptNcaCtrRange(inCh, meta.entry.offset, metaCtrKey, pfsSec.upperNonce8, pfsBase + 0x10, tblSize, -1);
+                byte[] strBytes = Arrays.copyOfRange(pfsTbl, fCount * 0x18, pfsTbl.length);
+                long dataBase = pfsBase + 0x10 + tblSize;
+
+                byte[] cnmtBytes = null;
+                for (int i = 0; i < fCount; i++) {
+                    long fOff = readU64LE(pfsTbl, i * 0x18);
+                    long fSz = readU64LE(pfsTbl, i * 0x18 + 8);
+                    int nOff = (int) readU32LE(pfsTbl, i * 0x18 + 16);
+                    String fn = readCString(strBytes, nOff);
+                    if (fn.toLowerCase(Locale.ROOT).endsWith(".cnmt") && fSz >= 0x20) {
+                        cnmtBytes = metaCtrKey == null
+                            ? readChannelSlice(inCh, meta.entry.offset + dataBase + fOff, (int) fSz)
+                            : decryptNcaCtrRange(inCh, meta.entry.offset, metaCtrKey, pfsSec.upperNonce8, dataBase + fOff, (int) fSz, -1);
+                        break;
+                    }
+                }
+                if (cnmtBytes == null || cnmtBytes.length < 0x20) continue;
+
+                long tid = readU64LE(cnmtBytes, 0x00);
+                long ver = readU32LE(cnmtBytes, 0x08);
+                int rawMetaType = cnmtBytes[0x0c] & 0xff;
+                int extSize = readU16LE(cnmtBytes, 0x0e);
+                int contentCount = readU16LE(cnmtBytes, 0x10);
+                String kind = classifyCnmtKind(rawMetaType, tid);
+
+                Map<String, ContainerEntry> groupMembers = new LinkedHashMap<>();
+                Set<String> groupRights = new LinkedHashSet<>();
+                if (meta.rightsHex != null) groupRights.add(meta.rightsHex);
+
+                int tableOff = 0x20 + extSize;
+                for (int c = 0; c < contentCount; c++) {
+                    int recOff = tableOff + c * 0x38;
+                    if (recOff + 0x38 > cnmtBytes.length) break;
+                    String contentId = bytesToHex(cnmtBytes, recOff + 0x20, 16);
+                    String ncaKey = contentId + ".nca";
+                    ContainerEntry ce = entryByLowerName.get(ncaKey);
+                    if (ce != null) {
+                        groupMembers.put(ce.name, ce);
+                        SplitNcaMeta subMeta = ncaByLowerName.get(ncaKey);
+                        if (subMeta != null && subMeta.rightsHex != null) {
+                            groupRights.add(subMeta.rightsHex);
+                        }
+                    }
+                }
+                groupMembers.put(meta.entry.name, meta.entry);
+
+                // Attach matching .tik and .cert for every rightsId used in this package
+                String tidHexLower = String.format(Locale.ROOT, "%016x", tid);
+                for (String rHex : groupRights) {
+                    ContainerEntry tikE = tikByRights.get(rHex);
+                    if (tikE != null) {
+                        groupMembers.put(tikE.name, tikE);
+                        String tLower = tikE.name.toLowerCase(Locale.ROOT);
+                        String stem = tLower.endsWith(".tik") ? tLower.substring(0, tLower.length() - 4) : tLower;
+                        ContainerEntry certE = certByStem.get(stem);
+                        if (certE == null) certE = certByStem.get(rHex);
+                        if (certE != null) groupMembers.put(certE.name, certE);
+                    }
+                }
+                // Fallback match by <titleId> prefix if a ticket wasn't matched via rightsId
+                for (Map.Entry<String, String> rt : rightsByTikStem.entrySet()) {
+                    if (rt.getKey().startsWith(tidHexLower)) {
+                        ContainerEntry tikE = tikByRights.get(rt.getValue());
+                        if (tikE != null && !groupMembers.containsKey(tikE.name)) {
+                            groupMembers.put(tikE.name, tikE);
+                            ContainerEntry certE = certByStem.get(rt.getKey());
+                            if (certE != null) groupMembers.put(certE.name, certE);
+                        }
+                    }
+                }
+
+                String kindTag = "base".equals(kind) ? "Base" : ("update".equals(kind) ? "Update" : "DLC");
+                String tidUpper = String.format(Locale.ROOT, "%016X", tid);
+                String candidateName = baseDisplayName + " [" + kindTag + "][" + tidUpper + "][v" + ver + "].nsp";
+                int dedup = 2;
+                while (usedOutNames.contains(candidateName.toLowerCase(Locale.ROOT))) {
+                    candidateName = baseDisplayName + " [" + kindTag + "][" + tidUpper + "][v" + ver + "]_" + dedup + ".nsp";
+                    dedup++;
+                }
+                usedOutNames.add(candidateName.toLowerCase(Locale.ROOT));
+
+                allGroups.add(new SplitPackageSpec(kind, tid, ver, candidateName, new ArrayList<>(groupMembers.values())));
+            }
+
+            List<SplitPackageSpec> selected = new ArrayList<>();
+            for (SplitPackageSpec g : allGroups) {
+                if ("all".equals(target) || g.kind.equals(target)) {
+                    selected.add(g);
+                }
+            }
+
+            if (selected.isEmpty()) {
+                if ("base".equals(target)) {
+                    throw new IllegalArgumentException("Nenhum Jogo Base encontrado neste .nsp.");
+                } else if ("update".equals(target)) {
+                    throw new IllegalArgumentException("Nenhum Update encontrado neste .nsp.");
+                } else if ("dlc".equals(target)) {
+                    throw new IllegalArgumentException("Nenhuma DLC encontrada neste .nsp.");
+                } else {
+                    throw new IllegalArgumentException("Nenhum pacote (.cnmt.nca) válido encontrado neste .nsp.");
+                }
+            }
+
             long totalBytes = 0;
-            for (ContainerEntry e : entries) totalBytes += e.size;
+            int totalMembers = 0;
+            for (SplitPackageSpec g : selected) {
+                for (ContainerEntry m : g.members) totalBytes += m.size;
+                totalMembers += g.members.size();
+            }
             long denom = Math.max(1L, totalBytes);
             long copied = 0;
             byte[] buf = new byte[IO_BUF_BYTES];
 
-            File outDir = FinalRomNativeOutput.openWritableDirectory(ctx, uri, folderStem + "_split");
-            if (outDir != null) {
-                for (int i = 0; i < entries.size(); i++) {
-                    ContainerEntry e = entries.get(i);
-                    if (cancelled.get()) throw new RuntimeException("Cancelled");
-                    File f = FinalRomNativeOutput.createSafeChildFile(outDir, e.name);
-                    try (FileOutputStream fos = new FileOutputStream(f);
-                         FileChannel fOut = fos.getChannel()) {
-                        long pos = e.offset;
-                        long rem = e.size;
+            String lastSavedPath = "";
+            String lastOutputName = "";
+
+            for (int gi = 0; gi < selected.size(); gi++) {
+                SplitPackageSpec pkg = selected.get(gi);
+                if (cancelled.get()) throw new RuntimeException("Cancelled");
+
+                List<String> mNames = new ArrayList<>(pkg.members.size());
+                List<Long> mSizes = new ArrayList<>(pkg.members.size());
+                for (ContainerEntry m : pkg.members) {
+                    mNames.add(m.name);
+                    mSizes.add(m.size);
+                }
+                byte[] pfsHdr = buildAlignedPfs0Header(mNames, mSizes);
+
+                try (FinalRomNativeOutput out = FinalRomNativeOutput.open(ctx, pkg.outName, "application/octet-stream", uri)) {
+                    FileChannel outCh = out.getChannel();
+                    writeChannel(outCh, pfsHdr, 0, pfsHdr.length);
+                    for (ContainerEntry m : pkg.members) {
+                        if (cancelled.get()) throw new RuntimeException("Cancelled");
+                        long pos = m.offset;
+                        long rem = m.size;
                         while (rem > 0) {
                             int take = (int) Math.min(buf.length, rem);
                             ByteBuffer rbb = ByteBuffer.wrap(buf, 0, take);
@@ -697,64 +1071,33 @@ public final class FinalRomSwitchEngine {
                                 got += n;
                             }
                             if (got <= 0) break;
-                            writeChannel(fOut, buf, 0, got);
+                            writeChannel(outCh, buf, 0, got);
                             pos += got;
                             rem -= got;
                             copied += got;
-                            cb.onProgress((double) copied / denom, "Separando: " + e.name);
+                            cb.onProgress(
+                                0.08 + 0.91 * ((double) copied / denom),
+                                "Separando (" + (gi + 1) + "/" + selected.size() + "): " + pkg.outName
+                            );
                         }
                     }
+                    lastSavedPath = out.commit();
+                    lastOutputName = out.getFilename();
                 }
-                FinalRomNativeOutput.scanFileOrDirectory(ctx, outDir);
-                cb.onProgress(1.0, "Concluído!");
-                return new JSONObject()
-                    .put("savedPath", FinalRomNativeOutput.formatReadablePath(outDir) + "/")
-                    .put("outputName", outDir.getName())
-                    .put("memberCount", entries.size())
-                    .toString();
             }
 
-            try (FinalRomNativeOutput zipOut = FinalRomNativeOutput.open(ctx, folderStem + "_split.zip", "application/zip", uri)) {
-                BufferedOutputStream bos = new BufferedOutputStream(Channels.newOutputStream(zipOut.getChannel()), 1024 * 1024);
-                ZipOutputStream zos = new ZipOutputStream(bos);
-                zos.setMethod(ZipOutputStream.STORED);
-                CRC32 crc = new CRC32();
-                for (ContainerEntry e : entries) {
-                    if (cancelled.get()) throw new RuntimeException("Cancelled");
-                    crc.reset();
-                    long pC = e.offset, rC = e.size;
-                    while (rC > 0) {
-                        byte[] s = readChannelSlice(inCh, pC, (int) Math.min(buf.length, rC));
-                        if (s.length == 0) break;
-                        crc.update(s);
-                        pC += s.length; rC -= s.length;
-                    }
-                    ZipEntry ze = new ZipEntry(e.name);
-                    ze.setMethod(ZipEntry.STORED);
-                    ze.setSize(e.size);
-                    ze.setCompressedSize(e.size);
-                    ze.setCrc(crc.getValue());
-                    zos.putNextEntry(ze);
-                    long p = e.offset, r = e.size;
-                    while (r > 0) {
-                        byte[] s = readChannelSlice(inCh, p, (int) Math.min(buf.length, r));
-                        if (s.length == 0) break;
-                        zos.write(s);
-                        p += s.length; r -= s.length;
-                        copied += s.length;
-                        cb.onProgress((double) copied / denom, "Separando: " + e.name);
-                    }
-                    zos.closeEntry();
-                }
-                zos.flush();
-                bos.flush();
-                cb.onProgress(1.0, "Concluído!");
-                return new JSONObject()
-                    .put("savedPath", zipOut.commit())
-                    .put("outputName", zipOut.getFilename())
-                    .put("memberCount", entries.size())
-                    .toString();
-            }
+            cb.onProgress(1.0, "Concluído!");
+            String summaryPath = selected.size() == 1
+                ? lastSavedPath
+                : (lastSavedPath.contains("/")
+                    ? lastSavedPath.substring(0, lastSavedPath.lastIndexOf('/') + 1)
+                    : lastSavedPath);
+            return new JSONObject()
+                .put("savedPath", summaryPath)
+                .put("outputName", selected.size() == 1 ? lastOutputName : (selected.size() + " .nsp"))
+                .put("packageCount", selected.size())
+                .put("memberCount", totalMembers)
+                .toString();
         }
     }
 
@@ -1033,6 +1376,7 @@ public final class FinalRomSwitchEngine {
         }
 
         List<ProgramNca> programs = new ArrayList<>();
+        List<ProgramNca> controls = new ArrayList<>();
         for (NcaRef ref : ncaRefs) {
             if (cancelled.get()) throw new RuntimeException("Cancelled");
             try (ParcelFileDescriptor pfd = resolver.openFileDescriptor(ref.uri, "r");
@@ -1040,7 +1384,8 @@ public final class FinalRomSwitchEngine {
                  FileChannel ch = fis.getChannel()) {
                 byte[] rawHdr = readChannelSlice(ch, ref.offset, 0xc00);
                 byte[] decHdr = decryptNcaHeader(rawHdr, headerKey);
-                if ((decHdr[0x205] & 0xff) != 0) continue; // Only Program NCAs
+                int contentType = decHdr[0x205] & 0xff;
+                if (contentType != 0 && contentType != 2) continue; // Program (0) and Control (2) NCAs
 
                 int kaekIdx = decHdr[0x207] & 0xff;
                 int mKeyIdx = Math.max(0, Math.max(decHdr[0x206] & 0xff, decHdr[0x220] & 0xff) - 1);
@@ -1066,6 +1411,7 @@ public final class FinalRomSwitchEngine {
                         String rightsHex = bytesToHex(decHdr, 0x230, 16);
                         byte[] encTitleKey = ticketMap.get(rightsHex);
                         if (encTitleKey == null) {
+                            if (contentType == 2) continue; // Best-effort Control extraction
                             throw new IllegalArgumentException("Missing .tik ticket for rights ID " + rightsHex);
                         }
                         p.rawCtrKey = aesEcb(deriveTitleKek(prodKeys, mKeyIdx), encTitleKey, Cipher.DECRYPT_MODE);
@@ -1074,8 +1420,12 @@ public final class FinalRomSwitchEngine {
                         p.rawCtrKey = aesEcb(kaek, Arrays.copyOfRange(decHdr, 0x320, 0x330), Cipher.DECRYPT_MODE);
                     }
                 }
-                p.isUpdateBktr = p.romfs != null && p.romfs.encType == 4;
-                programs.add(p);
+                if (contentType == 0) {
+                    p.isUpdateBktr = p.romfs != null && p.romfs.encType == 4;
+                    programs.add(p);
+                } else if (p.romfs != null) {
+                    controls.add(p);
+                }
             }
         }
 
@@ -1203,6 +1553,57 @@ public final class FinalRomSwitchEngine {
                     sz,
                     resolveRomfsSegments(rfOffs.get(idx), sz, baseNca, updateNca, indStarts, indBuckets, ctrStarts, ctrBuckets)
                 ));
+            }
+        }
+
+        // 3. Control NCA entries (control.nacp + icon_*.dat) when extracting full folder
+        if (wantExefs && wantRomfs && !controls.isEmpty()) {
+            ProgramNca ctrlNca = controls.get(0);
+            if (updateNca != null) {
+                for (ProgramNca c : controls) {
+                    if (c.uri.equals(updateNca.uri)) {
+                        ctrlNca = c; // Prefer Control NCA paired with Update NSP when separate files provided
+                    }
+                }
+                if (ctrlNca == controls.get(0) && controls.size() > 1) {
+                    ctrlNca = controls.get(controls.size() - 1);
+                }
+            }
+            if (ctrlNca.romfs != null) {
+                try {
+                    NcaSec cSec = ctrlNca.romfs;
+                    byte[] cHdr = readSecSlice(resolver, ctrlNca, cSec, cSec.ivfcRelOffset, 0x50, -1);
+                    long cDirOff = readU64LE(cHdr, 0x18);
+                    long cDirSz = readU64LE(cHdr, 0x20);
+                    long cFileOff = readU64LE(cHdr, 0x38);
+                    long cFileSz = readU64LE(cHdr, 0x40);
+                    long cDataOff = readU64LE(cHdr, 0x48);
+                    byte[] cDirTbl = readSecSlice(resolver, ctrlNca, cSec, cSec.ivfcRelOffset + cDirOff, (int) cDirSz, -1);
+                    byte[] cFileTbl = readSecSlice(resolver, ctrlNca, cSec, cSec.ivfcRelOffset + cFileOff, (int) cFileSz, -1);
+
+                    List<String> cPaths = new ArrayList<>();
+                    List<Long> cOffs = new ArrayList<>();
+                    List<Long> cSizes = new ArrayList<>();
+                    walkRomfsDirTyped(cDirTbl, cFileTbl, 0, "", cDataOff, cPaths, cOffs, cSizes);
+
+                    for (int idx = 0; idx < cPaths.size(); idx++) {
+                        long sz = cSizes.get(idx);
+                        List<SegmentSpec> segs = new ArrayList<>();
+                        if (sz > 0) {
+                            segs.add(new SegmentSpec(
+                                ctrlNca.uri,
+                                ctrlNca.ncaStart,
+                                cSec.encType == 1 ? null : ctrlNca.rawCtrKey,
+                                cSec.upperNonce8,
+                                -1,
+                                cSec.startOffset + cSec.ivfcRelOffset + cOffs.get(idx),
+                                sz
+                            ));
+                        }
+                        planned.add(new PlannedFile("control/" + cPaths.get(idx), sz, segs));
+                    }
+                } catch (Exception ignored) {
+                }
             }
         }
 
@@ -1925,6 +2326,252 @@ public final class FinalRomSwitchEngine {
         System.arraycopy(finalHdr, 0, ncaBytes, 0, 0xc00);
         System.arraycopy(hashTbl, 0, ncaBytes, 0xc00, hashTbl.length);
         System.arraycopy(pfsData, 0, ncaBytes, 0xc00 + hashPadLen, pfsSize);
+        return ncaBytes;
+    }
+
+    private static byte[] buildSmallRomfsNcaBytes(
+        int contentType,
+        long titleId,
+        List<String> names,
+        List<byte[]> payloads,
+        byte[] headerKey
+    ) throws Exception {
+        final class DNode {
+            final byte[] nameBytes;
+            final int parentIdx;
+            int metaOffset;
+            final List<Integer> children = new ArrayList<>();
+            final List<Integer> files = new ArrayList<>();
+            DNode(byte[] nb, int p) { nameBytes = nb; parentIdx = p; }
+        }
+        final class FNode {
+            final byte[] nameBytes;
+            final int parentDirIdx;
+            int metaOffset;
+            final long dataOffset;
+            final byte[] data;
+            FNode(byte[] nb, int p, long d, byte[] bytes) { nameBytes = nb; parentDirIdx = p; dataOffset = d; data = bytes; }
+        }
+
+        List<DNode> dirs = new ArrayList<>();
+        dirs.add(new DNode(new byte[0], 0));
+        Map<String, Integer> dirMap = new HashMap<>();
+        dirMap.put("", 0);
+        List<FNode> fNodes = new ArrayList<>(names.size());
+
+        long dataCursor = 0;
+        for (int i = 0; i < names.size(); i++) {
+            String clean = names.get(i).replace('\\', '/');
+            while (clean.startsWith("/")) clean = clean.substring(1);
+            int slash = clean.lastIndexOf('/');
+            String dirPath = slash == -1 ? "" : clean.substring(0, slash);
+            String baseName = slash == -1 ? clean : clean.substring(slash + 1);
+            int parentDirIdx = 0;
+            if (!dirPath.isEmpty()) {
+                Integer hit = dirMap.get(dirPath);
+                if (hit != null) {
+                    parentDirIdx = hit;
+                } else {
+                    String[] segs = dirPath.split("/");
+                    StringBuilder accum = new StringBuilder();
+                    int curIdx = 0;
+                    for (String seg : segs) {
+                        if (seg.isEmpty()) continue;
+                        if (accum.length() > 0) accum.append('/');
+                        accum.append(seg);
+                        String key = accum.toString();
+                        Integer kHit = dirMap.get(key);
+                        if (kHit != null) {
+                            curIdx = kHit;
+                        } else {
+                            int nIdx = dirs.size();
+                            dirs.add(new DNode(seg.getBytes(StandardCharsets.UTF_8), curIdx));
+                            dirs.get(curIdx).children.add(nIdx);
+                            dirMap.put(key, nIdx);
+                            curIdx = nIdx;
+                        }
+                    }
+                    parentDirIdx = curIdx;
+                }
+            }
+            byte[] payload = payloads.get(i);
+            long alignedOff = alignUp(dataCursor, 16);
+            int fIdx = fNodes.size();
+            fNodes.add(new FNode(baseName.getBytes(StandardCharsets.UTF_8), parentDirIdx, alignedOff, payload));
+            dirs.get(parentDirIdx).files.add(fIdx);
+            dataCursor = alignedOff + payload.length;
+        }
+
+        long dataEndAligned = alignUp(dataCursor, 4);
+
+        int dirMetaLen = 0;
+        for (DNode d : dirs) {
+            d.metaOffset = dirMetaLen;
+            dirMetaLen += (int) alignUp(0x18 + d.nameBytes.length, 4);
+        }
+        int fileMetaLen = 0;
+        for (FNode f : fNodes) {
+            f.metaOffset = fileMetaLen;
+            fileMetaLen += (int) alignUp(0x20 + f.nameBytes.length, 4);
+        }
+
+        int dirHashCount = getHashTableSize(dirs.size());
+        int fileHashCount = getHashTableSize(fNodes.size());
+        byte[] dirHashTable = new byte[dirHashCount * 4];
+        Arrays.fill(dirHashTable, (byte) 0xff);
+        byte[] fileHashTable = new byte[fileHashCount * 4];
+        Arrays.fill(fileHashTable, (byte) 0xff);
+
+        byte[] dirMetaBuf = new byte[dirMetaLen];
+        for (int i = 0; i < dirs.size(); i++) {
+            DNode d = dirs.get(i);
+            int off = d.metaOffset;
+            int parentOff = dirs.get(d.parentIdx).metaOffset;
+            List<Integer> siblings = dirs.get(d.parentIdx).children;
+            int myPos = siblings.indexOf(i);
+            long nextSib = (i == 0 || myPos == -1 || myPos + 1 >= siblings.size())
+                ? 0xffffffffL : dirs.get(siblings.get(myPos + 1)).metaOffset;
+            long firstChild = d.children.isEmpty() ? 0xffffffffL : dirs.get(d.children.get(0)).metaOffset;
+            long firstFile = d.files.isEmpty() ? 0xffffffffL : fNodes.get(d.files.get(0)).metaOffset;
+
+            int bucket = (int) (calcRomfsHash(parentOff, d.nameBytes) % dirHashCount);
+            long prevHead = readU32LE(dirHashTable, bucket * 4);
+            writeU32LE(dirHashTable, bucket * 4, off);
+
+            writeU32LE(dirMetaBuf, off + 0x00, parentOff);
+            writeU32LE(dirMetaBuf, off + 0x04, nextSib);
+            writeU32LE(dirMetaBuf, off + 0x08, firstChild);
+            writeU32LE(dirMetaBuf, off + 0x0c, firstFile);
+            writeU32LE(dirMetaBuf, off + 0x10, prevHead);
+            writeU32LE(dirMetaBuf, off + 0x14, d.nameBytes.length);
+            System.arraycopy(d.nameBytes, 0, dirMetaBuf, off + 0x18, d.nameBytes.length);
+        }
+
+        byte[] fileMetaBuf = new byte[fileMetaLen];
+        for (int i = 0; i < fNodes.size(); i++) {
+            FNode f = fNodes.get(i);
+            int off = f.metaOffset;
+            int parentOff = dirs.get(f.parentDirIdx).metaOffset;
+            List<Integer> siblings = dirs.get(f.parentDirIdx).files;
+            int myPos = siblings.indexOf(i);
+            long nextSib = (myPos == -1 || myPos + 1 >= siblings.size())
+                ? 0xffffffffL : fNodes.get(siblings.get(myPos + 1)).metaOffset;
+
+            int bucket = (int) (calcRomfsHash(parentOff, f.nameBytes) % fileHashCount);
+            long prevHead = readU32LE(fileHashTable, bucket * 4);
+            writeU32LE(fileHashTable, bucket * 4, off);
+
+            writeU32LE(fileMetaBuf, off + 0x00, parentOff);
+            writeU32LE(fileMetaBuf, off + 0x04, nextSib);
+            writeU64LE(fileMetaBuf, off + 0x08, f.dataOffset);
+            writeU64LE(fileMetaBuf, off + 0x10, f.data.length);
+            writeU32LE(fileMetaBuf, off + 0x18, prevHead);
+            writeU32LE(fileMetaBuf, off + 0x1c, f.nameBytes.length);
+            System.arraycopy(f.nameBytes, 0, fileMetaBuf, off + 0x20, f.nameBytes.length);
+        }
+
+        final int DATA_OFFSET = 0x200;
+        long dirHashOff = DATA_OFFSET + dataEndAligned;
+        long dirMetaOff = dirHashOff + dirHashTable.length;
+        long fileHashOff = dirMetaOff + dirMetaBuf.length;
+        long fileMetaOff = fileHashOff + fileHashTable.length;
+        long rawRomfsSize = fileMetaOff + fileMetaBuf.length;
+        int totalRomfsSize = (int) alignUp(rawRomfsSize, IVFC_BLOCK);
+
+        byte[] lvl5Bytes = new byte[totalRomfsSize];
+        writeU64LE(lvl5Bytes, 0x00, 0x50L);
+        writeU64LE(lvl5Bytes, 0x08, dirHashOff);
+        writeU64LE(lvl5Bytes, 0x10, dirHashTable.length);
+        writeU64LE(lvl5Bytes, 0x18, dirMetaOff);
+        writeU64LE(lvl5Bytes, 0x20, dirMetaBuf.length);
+        writeU64LE(lvl5Bytes, 0x28, fileHashOff);
+        writeU64LE(lvl5Bytes, 0x30, fileHashTable.length);
+        writeU64LE(lvl5Bytes, 0x38, fileMetaOff);
+        writeU64LE(lvl5Bytes, 0x40, fileMetaBuf.length);
+        writeU64LE(lvl5Bytes, 0x48, DATA_OFFSET);
+
+        for (FNode f : fNodes) {
+            System.arraycopy(f.data, 0, lvl5Bytes, DATA_OFFSET + (int) f.dataOffset, f.data.length);
+        }
+        int tPos = (int) dirHashOff;
+        System.arraycopy(dirHashTable, 0, lvl5Bytes, tPos, dirHashTable.length); tPos += dirHashTable.length;
+        System.arraycopy(dirMetaBuf, 0, lvl5Bytes, tPos, dirMetaBuf.length); tPos += dirMetaBuf.length;
+        System.arraycopy(fileHashTable, 0, lvl5Bytes, tPos, fileHashTable.length); tPos += fileHashTable.length;
+        System.arraycopy(fileMetaBuf, 0, lvl5Bytes, tPos, fileMetaBuf.length);
+
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[][] levels = new byte[5][];
+        byte[] child = lvl5Bytes;
+        for (int l = 4; l >= 0; l--) {
+            int blocks = Math.max(1, (child.length + IVFC_BLOCK - 1) / IVFC_BLOCK);
+            int paddedLen = (int) alignUp(blocks * 32L, IVFC_BLOCK);
+            byte[] lvl = new byte[paddedLen];
+            for (int b = 0; b < blocks; b++) {
+                int off = b * IVFC_BLOCK;
+                int len = Math.min(IVFC_BLOCK, child.length - off);
+                md.reset();
+                if (len == IVFC_BLOCK) {
+                    md.update(child, off, IVFC_BLOCK);
+                } else {
+                    byte[] z = new byte[IVFC_BLOCK];
+                    if (len > 0) System.arraycopy(child, off, z, 0, len);
+                    md.update(z, 0, IVFC_BLOCK);
+                }
+                System.arraycopy(md.digest(), 0, lvl, b * 32, 32);
+            }
+            levels[l] = lvl;
+            child = lvl;
+        }
+        byte[] masterHash = sha256Single(levels[0]);
+
+        long ivfcMetaTotal = 0;
+        for (int l = 0; l < 5; l++) ivfcMetaTotal += levels[l].length;
+        long secPadLen = alignUp(ivfcMetaTotal + totalRomfsSize, 0x200);
+        long ncaSize = 0xc00L + secPadLen;
+
+        byte[] plainHdr = buildNca3BaseHeader(contentType, titleId, ncaSize);
+        writeU32LE(plainHdr, 0x240, 0xc00 / 0x200);
+        writeU32LE(plainHdr, 0x244, ncaSize / 0x200);
+        writeU32LE(plainHdr, 0x248, 1);
+
+        int fsOff = 0x400;
+        writeU16LE(plainHdr, fsOff, 2);
+        plainHdr[fsOff + 2] = 0; // RomFS
+        plainHdr[fsOff + 3] = 3; // HierarchicalIntegrity
+        plainHdr[fsOff + 4] = 1; // None
+        plainHdr[fsOff + 8] = 'I'; plainHdr[fsOff + 9] = 'V';
+        plainHdr[fsOff + 10] = 'F'; plainHdr[fsOff + 11] = 'C';
+        writeU32LE(plainHdr, fsOff + 12, 0x20000);
+        writeU32LE(plainHdr, fsOff + 16, 0x20);
+        writeU32LE(plainHdr, fsOff + 20, 7);
+
+        long logOff = 0;
+        for (int l = 0; l < 5; l++) {
+            int lvlOff = fsOff + 0x18 + l * 0x18;
+            writeU64LE(plainHdr, lvlOff, logOff);
+            writeU64LE(plainHdr, lvlOff + 8, levels[l].length);
+            writeU32LE(plainHdr, lvlOff + 16, 14);
+            logOff += levels[l].length;
+        }
+        int lvl5HdrOff = fsOff + 0x18 + 5 * 0x18;
+        writeU64LE(plainHdr, lvl5HdrOff, logOff);
+        writeU64LE(plainHdr, lvl5HdrOff + 8, totalRomfsSize);
+        writeU32LE(plainHdr, lvl5HdrOff + 16, 14);
+        System.arraycopy(masterHash, 0, plainHdr, fsOff + 0xc0, 32);
+        populateNca3SectionHashes(plainHdr);
+
+        byte[] finalHdr = (headerKey != null && headerKey.length >= 32)
+            ? encryptNca3Header(plainHdr, headerKey)
+            : plainHdr;
+
+        byte[] ncaBytes = new byte[(int) ncaSize];
+        System.arraycopy(finalHdr, 0, ncaBytes, 0, 0xc00);
+        int outPos = 0xc00;
+        for (int l = 0; l < 5; l++) {
+            System.arraycopy(levels[l], 0, ncaBytes, outPos, levels[l].length);
+            outPos += levels[l].length;
+        }
+        System.arraycopy(lvl5Bytes, 0, ncaBytes, outPos, totalRomfsSize);
         return ncaBytes;
     }
 
@@ -2658,9 +3305,9 @@ public final class FinalRomSwitchEngine {
                 }
                 if (!hasNacp) {
                     ctrlNames.add(0, "control.nacp");
-                    ctrlPayloads.add(0, buildSynthesizedNacp(rawStem, titleId));
+                    ctrlPayloads.add(0, buildSynthesizedNacp(cleanSwitchTitleForNacp(rawStem), titleId));
                 }
-                byte[] ctrlNcaBytes = buildSmallPfs0NcaBytes(2, titleId, ctrlNames, ctrlPayloads, headerKey);
+                byte[] ctrlNcaBytes = buildSmallRomfsNcaBytes(2, titleId, ctrlNames, ctrlPayloads, headerKey);
                 long ctrlNcaSize = ctrlNcaBytes.length;
                 byte[] ctrlFullHash = sha256Single(ctrlNcaBytes);
                 byte[] ctrlIdBytes = Arrays.copyOf(ctrlFullHash, 16);

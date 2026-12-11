@@ -140,6 +140,7 @@ export interface NativeJobExtra {
   checks?: NativePatchCheck[];
   entryCount?: number;
   memberCount?: number;
+  packageCount?: number;
   appliedUpdate?: boolean;
 }
 
@@ -572,7 +573,7 @@ export function runNativeSwitchJob(params: {
   names: string[];
   outputName: string;
   keysText?: string | null;
-  extractTarget?: 'both' | 'exefs' | 'romfs';
+  extractTarget?: 'both' | 'exefs' | 'romfs' | 'all' | 'base' | 'update' | 'dlc';
   signal?: AbortSignal;
   onProgress?: (fraction: number, message: string) => void;
 }): Promise<{
@@ -580,6 +581,7 @@ export function runNativeSwitchJob(params: {
   outputName: string;
   entryCount?: number;
   memberCount?: number;
+  packageCount?: number;
   appliedUpdate?: boolean;
 }> {
   if (!isNativeAndroid() || !window.FinalRomAndroid?.startNativeSwitchJob) {
@@ -597,7 +599,7 @@ export function runNativeSwitchJob(params: {
         JSON.stringify(params.names),
         params.outputName,
         params.keysText || '',
-        params.extractTarget || 'both',
+        params.extractTarget || (params.action === 'split' ? 'all' : 'both'),
       );
     },
     (res) => ({
@@ -605,6 +607,7 @@ export function runNativeSwitchJob(params: {
       outputName: res.outputName || params.outputName,
       entryCount: res.extra.entryCount,
       memberCount: res.extra.memberCount,
+      packageCount: res.extra.packageCount,
       appliedUpdate: res.extra.appliedUpdate,
     }),
   );

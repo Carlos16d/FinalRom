@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractSwitchExeFsRomFsZip, packFolderToNsp, readPfs0Entries } from './switchTools';
-import { decryptNcaHeader, sha256Bytes } from './switchCrypto';
+import {
+  extractSwitchExeFsRomFsZip,
+  packFolderToNsp,
+  readPfs0Entries,
+  splitSwitchPackage,
+} from './switchTools';
+import { decryptNcaHeader, encryptNca3Header, sha256Bytes } from './switchCrypto';
 
 function makeFile(relPath: string, data: Uint8Array): File {
   const parts = relPath.split('/');
@@ -125,7 +130,7 @@ async function verifyHierarchicalSha256Section(ncaBytes: Uint8Array, plainHeader
   return pfs0Bytes;
 }
 
-async function verifyIvfcRomfsSection(ncaBytes: Uint8Array, plainHeader: Uint8Array, secIdx: number): Promise<void> {
+async function verifyIvfcRomfsSection(ncaBytes: Uint8Array, plainHeader: Uint8Array, secIdx: number): Promise<Uint8Array> {
   const dv = new DataView(plainHeader.buffer, plainHeader.byteOffset, plainHeader.byteLength);
   const startSec = dv.getUint32(0x240 + secIdx * 16, true);
   const endSec = dv.getUint32(0x240 + secIdx * 16 + 4, true);
@@ -167,6 +172,52 @@ async function verifyIvfcRomfsSection(ncaBytes: Uint8Array, plainHeader: Uint8Ar
       assert.deepEqual(digest, parent.subarray(b * 32, (b + 1) * 32), `IVFC level ${l}->${l + 1} block ${b} mismatch`);
     }
   }
+  return ncaBytes.subarray(secStart + levels[5].offset, secStart + levels[5].offset + levels[5].size);
+}
+
+function parseRomfsFilesFromBytes(romfs: Uint8Array): Map<string, Uint8Array> {
+  const dv = new DataView(romfs.buffer, romfs.byteOffset, romfs.byteLength);
+  const dOff = Number(dv.getBigUint64(0x18, true));
+  const dSz = Number(dv.getBigUint64(0x20, true));
+  const fOff = Number(dv.getBigUint64(0x38, true));
+  const fSz = Number(dv.getBigUint64(0x40, true));
+  const dataStart = Number(dv.getBigUint64(0x48, true));
+  const dTbl = romfs.subarray(dOff, dOff + dSz);
+  const fTbl = romfs.subarray(fOff, fOff + fSz);
+  const dDv = new DataView(dTbl.buffer, dTbl.byteOffset, dTbl.byteLength);
+  const fDv = new DataView(fTbl.buffer, fTbl.byteOffset, fTbl.byteLength);
+  const dec = new TextDecoder('utf-8');
+  const out = new Map<string, Uint8Array>();
+
+  const walk = (dirOff: number, prefix: string) => {
+    let cur = dirOff;
+    while (cur !== 0xffffffff && cur + 0x18 <= dTbl.length) {
+      const nextSib = dDv.getUint32(cur + 0x04, true);
+      const firstChild = dDv.getUint32(cur + 0x08, true);
+      const firstFile = dDv.getUint32(cur + 0x0c, true);
+      const nameSz = dDv.getUint32(cur + 0x14, true);
+      const dName = dirOff === 0 ? '' : dec.decode(dTbl.subarray(cur + 0x18, cur + 0x18 + nameSz));
+      const nextPrefix = dName ? (prefix ? `${prefix}/${dName}` : dName) : prefix;
+
+      let fCur = firstFile;
+      while (fCur !== 0xffffffff && fCur + 0x20 <= fTbl.length) {
+        const fNext = fDv.getUint32(fCur + 0x04, true);
+        const fDataOff = Number(fDv.getBigUint64(fCur + 0x08, true));
+        const fDataSz = Number(fDv.getBigUint64(fCur + 0x10, true));
+        const fNameSz = fDv.getUint32(fCur + 0x1c, true);
+        const fName = dec.decode(fTbl.subarray(fCur + 0x20, fCur + 0x20 + fNameSz));
+        const fullName = nextPrefix ? `${nextPrefix}/${fName}` : fName;
+        out.set(fullName, romfs.subarray(dataStart + fDataOff, dataStart + fDataOff + fDataSz));
+        fCur = fNext;
+      }
+
+      if (firstChild !== 0xffffffff) walk(firstChild, nextPrefix);
+      if (dirOff === 0) break;
+      cur = nextSib;
+    }
+  };
+  walk(0, '');
+  return out;
 }
 
 test('packFolderToNsp produces spec-compliant 3-NCA Switch NSP and round-trips cleanly', async () => {
@@ -175,6 +226,7 @@ test('packFolderToNsp produces spec-compliant 3-NCA Switch NSP and round-trips c
   const sdkBin = deterministicBytes(123, 42);
   const romBoot = deterministicBytes(333, 99);
   const romStage = deterministicBytes(40_000, 2025); // spans 3 16 KiB IVFC blocks
+  const iconBin = deterministicBytes(1024, 555);
   const emptyBin = new Uint8Array(0);
 
   const folderFiles = [
@@ -184,6 +236,7 @@ test('packFolderToNsp produces spec-compliant 3-NCA Switch NSP and round-trips c
     makeFile('MyGame_folder/romfs/boot.bin', romBoot),
     makeFile('MyGame_folder/romfs/levels/world1/stage.dat', romStage),
     makeFile('MyGame_folder/romfs/empty.bin', emptyBin),
+    makeFile('MyGame_folder/control/icon_AmericanEnglish.dat', iconBin),
   ];
 
   const headerKeyHex = '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
@@ -237,16 +290,17 @@ test('packFolderToNsp produces spec-compliant 3-NCA Switch NSP and round-trips c
   assert.deepEqual(exefsFiles[2].data, sdkBin);
   await verifyIvfcRomfsSection(prog.entry.data, prog.plainHdr, 1);
 
-  // Verify Control NCA + control.nacp
-  const ctrlPfs0 = await verifyHierarchicalSha256Section(ctrl.entry.data, ctrl.plainHdr, 0);
-  const ctrlEntries = parsePfs0FromBytes(ctrlPfs0);
-  assert.equal(ctrlEntries[0].name, 'control.nacp');
-  assert.equal(ctrlEntries[0].size, 0x4000);
-  const nacp = ctrlEntries[0].data;
+  // Verify Control NCA (IVFC RomFS Section 0) + control.nacp + icon
+  const ctrlRomfs = await verifyIvfcRomfsSection(ctrl.entry.data, ctrl.plainHdr, 0);
+  const ctrlFiles = parseRomfsFilesFromBytes(ctrlRomfs);
+  const nacp = ctrlFiles.get('control.nacp');
+  assert.ok(nacp, 'control.nacp missing in Control RomFS');
+  assert.equal(nacp.length, 0x4000);
   const nacpDv = new DataView(nacp.buffer, nacp.byteOffset, nacp.byteLength);
   assert.equal(new TextDecoder().decode(nacp.subarray(0, 6)), 'MyGame');
   assert.equal(nacpDv.getUint32(0x302c, true), 0x0000ffff);
   assert.equal(new TextDecoder().decode(nacp.subarray(0x3060, 0x3065)), '1.0.0');
+  assert.deepEqual(ctrlFiles.get('icon_AmericanEnglish.dat'), iconBin);
 
   // Verify Meta CNMT NCA + full hashes + ContentIds + digest footer
   const metaPfs0 = await verifyHierarchicalSha256Section(meta.entry.data, meta.plainHdr, 0);
@@ -278,13 +332,15 @@ test('packFolderToNsp produces spec-compliant 3-NCA Switch NSP and round-trips c
   assert.equal(parsedPfs0.length, 3);
 
   const exported = await extractSwitchExeFsRomFsZip([nspFile], prodKeysText, undefined, undefined, 'both');
-  assert.equal(exported.entryCount, 6);
+  assert.equal(exported.entryCount, 8);
   const zipMap = parseStoreZip(new Uint8Array(await exported.outputBlob.arrayBuffer()));
   assert.deepEqual(zipMap.get('MyGame/exefs/main'), mainBin);
   assert.deepEqual(zipMap.get('MyGame/exefs/sdk'), sdkBin);
   assert.deepEqual(zipMap.get('MyGame/romfs/boot.bin'), romBoot);
   assert.deepEqual(zipMap.get('MyGame/romfs/levels/world1/stage.dat'), romStage);
   assert.equal(zipMap.get('MyGame/romfs/empty.bin')?.length, 0);
+  assert.deepEqual(zipMap.get('MyGame/control/control.nacp'), nacp);
+  assert.deepEqual(zipMap.get('MyGame/control/icon_AmericanEnglish.dat'), iconBin);
 });
 
 test('packFolderToNsp supports RomFS-only folder and custom control.nacp', async () => {
@@ -313,8 +369,202 @@ test('packFolderToNsp supports RomFS-only folder and custom control.nacp', async
   const ctrl = byType.get(2)!;
   assert.ok(prog && ctrl);
   await verifyIvfcRomfsSection(prog, prog.subarray(0, 0xc00), 0);
-  const ctrlPfs = await verifyHierarchicalSha256Section(ctrl, ctrl.subarray(0, 0xc00), 0);
-  const ctrlFiles = parsePfs0FromBytes(ctrlPfs);
-  assert.equal(new TextDecoder().decode(ctrlFiles[0].data.subarray(0, 11)), 'CustomTitle');
+  const ctrlRomfs = await verifyIvfcRomfsSection(ctrl, ctrl.subarray(0, 0xc00), 0);
+  const ctrlFiles = parseRomfsFilesFromBytes(ctrlRomfs);
+  const nacp = ctrlFiles.get('control.nacp');
+  assert.ok(nacp);
+  assert.equal(new TextDecoder().decode(nacp.subarray(0, 11)), 'CustomTitle');
   assert.equal(new DataView(prog.buffer, prog.byteOffset, prog.byteLength).getBigUint64(0x210, true), titleId);
 });
+
+function buildRawPfs0Bytes(entries: Array<{ name: string; data: Uint8Array }>): Uint8Array {
+  const enc = new TextEncoder();
+  const names = entries.map((e) => enc.encode(e.name));
+  let strLen = 0;
+  const nameOffs: number[] = [];
+  for (const n of names) {
+    nameOffs.push(strLen);
+    strLen += n.length + 1;
+  }
+  const tblLen = entries.length * 0x18;
+  const rawHdr = 0x10 + tblLen + strLen;
+  const alignedHdr = Math.max(0x40, Math.ceil(rawHdr / 0x20) * 0x20);
+  const dataLen = entries.reduce((s, e) => s + e.data.length, 0);
+  const out = new Uint8Array(alignedHdr + dataLen);
+  out[0] = 0x50; out[1] = 0x46; out[2] = 0x53; out[3] = 0x30; // PFS0
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0x04, entries.length, true);
+  dv.setUint32(0x08, alignedHdr - 0x10 - tblLen, true);
+  let rel = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const off = 0x10 + i * 0x18;
+    dv.setBigUint64(off, BigInt(rel), true);
+    dv.setBigUint64(off + 8, BigInt(entries[i].data.length), true);
+    dv.setUint32(off + 16, nameOffs[i], true);
+    out.set(names[i], 0x10 + tblLen + nameOffs[i]);
+    out.set(entries[i].data, alignedHdr + rel);
+    rel += entries[i].data.length;
+  }
+  return out;
+}
+
+function buildMinimalCnmtNca(
+  titleId: bigint,
+  version: number,
+  metaType: number,
+  contentIdsHex: string[],
+  headerKey?: Uint8Array,
+): Uint8Array {
+  const extSize = 0x10;
+  const cnmtLen = 0x20 + extSize + contentIdsHex.length * 0x38 + 0x20;
+  const cnmt = new Uint8Array(cnmtLen);
+  const cdv = new DataView(cnmt.buffer);
+  cdv.setBigUint64(0x00, titleId, true);
+  cdv.setUint32(0x08, version, true);
+  cnmt[0x0c] = metaType;
+  cdv.setUint16(0x0e, extSize, true);
+  cdv.setUint16(0x10, contentIdsHex.length, true);
+  for (let i = 0; i < contentIdsHex.length; i++) {
+    const recOff = 0x20 + extSize + i * 0x38;
+    for (let b = 0; b < 16; b++) {
+      cnmt[recOff + 0x20 + b] = parseInt(contentIdsHex[i].slice(b * 2, b * 2 + 2), 16);
+    }
+  }
+  const typePrefix = metaType === 0x81 ? 'Patch' : metaType === 0x82 ? 'AddOnContent' : 'Application';
+  const cnmtName = `${typePrefix}_${titleId.toString(16).padStart(16, '0')}.cnmt`;
+  const pfs0 = buildRawPfs0Bytes([{ name: cnmtName, data: cnmt }]);
+  const ncaSize = 0xc00 + 0x200 + Math.ceil(pfs0.length / 0x200) * 0x200;
+  const hdr = new Uint8Array(0xc00);
+  hdr[0x200] = 0x4e; hdr[0x201] = 0x43; hdr[0x202] = 0x41; hdr[0x203] = 0x33;
+  hdr[0x205] = 1; // Meta
+  const hdv = new DataView(hdr.buffer);
+  hdv.setBigUint64(0x208, BigInt(ncaSize), true);
+  hdv.setBigUint64(0x210, titleId, true);
+  hdv.setUint32(0x240, 0xc00 / 0x200, true);
+  hdv.setUint32(0x244, ncaSize / 0x200, true);
+  hdv.setUint32(0x248, 1, true);
+  hdr[0x402] = 1; // PFS0
+  hdr[0x403] = 2; // HierarchicalSha256
+  hdr[0x404] = 1; // None
+  hdv.setBigUint64(0x430, 0n, true);
+  hdv.setBigUint64(0x438, 0x20n, true);
+  hdv.setBigUint64(0x440, 0x200n, true);
+  hdv.setBigUint64(0x448, BigInt(pfs0.length), true);
+  const finalHdr = headerKey ? encryptNca3Header(hdr, headerKey) : hdr;
+  const out = new Uint8Array(ncaSize);
+  out.set(finalHdr, 0);
+  out.set(pfs0, 0xe00);
+  return out;
+}
+
+function buildMinimalContentNca(
+  titleId: bigint,
+  headerKey?: Uint8Array,
+  rightsId?: Uint8Array,
+): Uint8Array {
+  const hdr = new Uint8Array(0xc00);
+  hdr[0x200] = 0x4e; hdr[0x201] = 0x43; hdr[0x202] = 0x41; hdr[0x203] = 0x33;
+  hdr[0x205] = 0; // Program
+  const hdv = new DataView(hdr.buffer);
+  hdv.setBigUint64(0x208, 0xc00n, true);
+  hdv.setBigUint64(0x210, titleId, true);
+  if (rightsId) hdr.set(rightsId.subarray(0, 16), 0x230);
+  return headerKey ? encryptNca3Header(hdr, headerKey) : hdr;
+}
+
+test('splitSwitchPackage extracts Base, Update, and DLC into standalone NSPs and filters targets', async () => {
+  const headerKeyHex = '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
+  const prodKeysText = `header_key = ${headerKeyHex}\n`;
+  const headerKey = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) headerKey[i] = parseInt(headerKeyHex.slice(i * 2, i * 2 + 2), 16);
+
+  const baseTid = 0x01007ef00011e000n;
+  const updTid = 0x01007ef00011e800n;
+  const dlcTid = 0x01007ef00011e001n;
+
+  const baseCid = '10000000000000000000000000000001';
+  const updCid = '20000000000000000000000000000002';
+  const dlcCid = '30000000000000000000000000000003';
+
+  const rights = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) rights[i] = 0xa0 + i;
+  const tik = new Uint8Array(0x2c0);
+  tik.set(rights, 0x2a0);
+  const cert = deterministicBytes(0x400, 99);
+  const updTikName = '01007ef00011e8000000000000000001.tik';
+  const updCertName = '01007ef00011e8000000000000000001.cert';
+
+  const baseProg = buildMinimalContentNca(baseTid, headerKey);
+  const baseCnmt = buildMinimalCnmtNca(baseTid, 0, 0x80, [baseCid], headerKey);
+  const updProg = buildMinimalContentNca(updTid, headerKey, rights);
+  const updCnmt = buildMinimalCnmtNca(updTid, 65536, 0x81, [updCid], headerKey);
+  const dlcData = buildMinimalContentNca(dlcTid, headerKey);
+  const dlcCnmt = buildMinimalCnmtNca(dlcTid, 0, 0x82, [dlcCid], headerKey);
+
+  const superNspBytes = buildRawPfs0Bytes([
+    { name: `${baseCid}.nca`, data: baseProg },
+    { name: 'aaaa0000000000000000000000000001.cnmt.nca', data: baseCnmt },
+    { name: `${updCid}.nca`, data: updProg },
+    { name: 'bbbb0000000000000000000000000002.cnmt.nca', data: updCnmt },
+    { name: updTikName, data: tik },
+    { name: updCertName, data: cert },
+    { name: `${dlcCid}.nca`, data: dlcData },
+    { name: 'cccc0000000000000000000000000003.cnmt.nca', data: dlcCnmt },
+  ]);
+  const superFile = new File([superNspBytes], 'MergedGame [01007EF00011E000][merged].nsp', {
+    type: 'application/octet-stream',
+  });
+
+  // 1) All 3 packages
+  const splitAll = await splitSwitchPackage(superFile, prodKeysText, 'all');
+  assert.equal(splitAll.outputs.length, 3);
+  assert.deepEqual(
+    splitAll.outputs.map((o) => o.kind),
+    ['base', 'update', 'dlc'],
+  );
+
+  const baseOutNames = parsePfs0FromBytes(new Uint8Array(await splitAll.outputs[0].outputBlob.arrayBuffer())).map((e) => e.name);
+  assert.deepEqual(baseOutNames.sort(), [
+    `${baseCid}.nca`,
+    'aaaa0000000000000000000000000001.cnmt.nca',
+  ]);
+  assert.ok(splitAll.outputs[0].outputName.includes('[Base]'));
+  assert.ok(splitAll.outputs[0].outputName.endsWith('.nsp'));
+
+  const updOutNames = parsePfs0FromBytes(new Uint8Array(await splitAll.outputs[1].outputBlob.arrayBuffer())).map((e) => e.name);
+  assert.deepEqual(updOutNames.sort(), [
+    updCertName,
+    updTikName,
+    `${updCid}.nca`,
+    'bbbb0000000000000000000000000002.cnmt.nca',
+  ]);
+  assert.ok(splitAll.outputs[1].outputName.includes('[Update]'));
+  assert.ok(splitAll.outputs[1].outputName.includes('[v65536]'));
+
+  const dlcOutNames = parsePfs0FromBytes(new Uint8Array(await splitAll.outputs[2].outputBlob.arrayBuffer())).map((e) => e.name);
+  assert.deepEqual(dlcOutNames.sort(), [
+    `${dlcCid}.nca`,
+    'cccc0000000000000000000000000003.cnmt.nca',
+  ]);
+  assert.ok(splitAll.outputs[2].outputName.includes('[DLC]'));
+
+  // 2) Target filtering
+  const onlyBase = await splitSwitchPackage(superFile, prodKeysText, 'base');
+  assert.equal(onlyBase.outputs.length, 1);
+  assert.equal(onlyBase.outputs[0].kind, 'base');
+
+  const onlyUpdate = await splitSwitchPackage(superFile, prodKeysText, 'update');
+  assert.equal(onlyUpdate.outputs.length, 1);
+  assert.equal(onlyUpdate.outputs[0].kind, 'update');
+
+  const onlyDlc = await splitSwitchPackage(superFile, prodKeysText, 'dlc');
+  assert.equal(onlyDlc.outputs.length, 1);
+  assert.equal(onlyDlc.outputs[0].kind, 'dlc');
+
+  // 3) Missing prod.keys for encrypted headers throws clear error
+  await assert.rejects(
+    () => splitSwitchPackage(superFile, '', 'all'),
+    /prod\.keys \(header_key\)/,
+  );
+});
+

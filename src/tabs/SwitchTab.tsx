@@ -25,7 +25,9 @@ import {
   packFolderToNsp,
   readPfs0Entries,
   readXciEntries,
+  splitSwitchPackage,
   SwitchContainerEntry,
+  SwitchSplitTarget,
   validateProdKeys,
 } from '../engines/switchTools';
 import {
@@ -69,6 +71,7 @@ export const SwitchTab: React.FC = () => {
 
   const [action, setAction] = useState<SwitchAction>('merge');
   const [folderTarget, setFolderTarget] = useState<'both' | 'exefs' | 'romfs'>('both');
+  const [splitTarget, setSplitTarget] = useState<SwitchSplitTarget>('all');
   const [mergeFiles, setMergeFiles] = useState<QueuedSwitchFile[]>([]);
   const [toFolderFiles, setToFolderFiles] = useState<QueuedSwitchFile[]>([]);
   const [fromFolderQueue, setFromFolderQueue] = useState<QueuedSwitchFolder[]>([]);
@@ -523,41 +526,70 @@ export const SwitchTab: React.FC = () => {
 
   const handleSplit = async () => {
     if (splitFiles.length === 0) return;
-    if (!nativeAndroid || splitFiles[0].source.kind !== 'native') {
-      showInfo(t('switchNativeRequired'));
-      return;
-    }
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     setRunning(true);
     const total = splitFiles.length;
     const start = performance.now();
     let ok = 0;
+    let totalPkgs = 0;
     let lastOut = '';
+    let lastBlob: Blob | undefined;
     let lastCount = 0;
     try {
       for (let i = 0; i < total; i++) {
         if (ctrl.signal.aborted) break;
-        const item = splitFiles[i].source as { kind: 'native'; name: string; uri: string };
-        const res = await runNativeSwitchJob({
-          action: 'split',
-          uris: [item.uri],
-          names: [item.name],
-          outputName: item.name,
-          signal: ctrl.signal,
-          onProgress: (frac, msg) =>
-            setProgress({ message: msg || t('statusUnmerging'), fraction: (i + frac) / total }),
-        });
-        lastOut = res.savedPath || res.outputName;
-        lastCount = res.memberCount ?? 0;
-        ok++;
+        const src = splitFiles[i].source;
+        if (src.kind === 'native') {
+          const res = await runNativeSwitchJob({
+            action: 'split',
+            uris: [src.uri],
+            names: [src.name],
+            outputName: src.name,
+            keysText: keysText ?? '',
+            extractTarget: splitTarget,
+            signal: ctrl.signal,
+            onProgress: (frac, msg) =>
+              setProgress({ message: msg || t('statusUnmerging'), fraction: (i + frac) / total }),
+          });
+          lastOut = res.savedPath || res.outputName;
+          lastBlob = undefined;
+          lastCount = res.memberCount ?? 0;
+          totalPkgs += res.packageCount ?? 1;
+          ok++;
+        } else {
+          const res = await splitSwitchPackage(
+            src.file,
+            keysText ?? '',
+            splitTarget,
+            (msg, frac) =>
+              setProgress({
+                message: `${t('statusUnmerging')} · ${msg}`,
+                fraction: (i + frac) / total,
+              }),
+            ctrl.signal,
+          );
+          for (const pkg of res.outputs) {
+            if (ctrl.signal.aborted) break;
+            const saved = await downloadBlobAsync(pkg.outputBlob, pkg.outputName);
+            lastOut = saved.savedPath || pkg.outputName;
+            lastBlob = res.outputs.length === 1 && total === 1 ? pkg.outputBlob : undefined;
+            totalPkgs++;
+          }
+          lastCount = res.totalMembers;
+          ok++;
+        }
       }
       if (!ctrl.signal.aborted && ok > 0) {
         const dur = ((performance.now() - start) / 1000).toFixed(2);
         if (total === 1) {
-          showSaved(lastOut, undefined, `${dur}s${lastCount ? ` · ${lastCount} files` : ''}`);
+          showSaved(
+            lastOut,
+            totalPkgs === 1 ? lastBlob : undefined,
+            `${dur}s · ${totalPkgs} .nsp${lastCount ? ` · ${lastCount} files` : ''}`,
+          );
         } else {
-          showInfo(`${t('queueDoneSummary', { ok, total })} (${dur}s)`);
+          showInfo(`${t('queueDoneSummary', { ok, total })} · ${totalPkgs} .nsp (${dur}s)`);
         }
       }
     } catch (err) {
@@ -664,6 +696,42 @@ export const SwitchTab: React.FC = () => {
           </div>
         )}
 
+        {action === 'unmerge' && (
+          <div
+            role="radiogroup"
+            aria-label={t('switchSplitTab')}
+            className="glass-segmented grid grid-cols-4 gap-1 p-1"
+          >
+            {(
+              [
+                { id: 'all', label: t('switchSplitTargetAll') },
+                { id: 'base', label: t('switchSplitTargetBase') },
+                { id: 'update', label: t('switchSplitTargetUpdate') },
+                { id: 'dlc', label: t('switchSplitTargetDlc') },
+              ] as const
+            ).map((opt) => {
+              const active = splitTarget === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  disabled={running}
+                  data-active={active}
+                  onClick={() => setSplitTarget(opt.id)}
+                  style={{
+                    color: active ? 'var(--md-on-surface)' : 'var(--md-on-surface-variant)',
+                  }}
+                  className="glass-segment-btn min-h-[36px] px-1.5 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {/* Queue controls */}
         <div className="flex justify-center gap-3">
           <input
@@ -731,6 +799,11 @@ export const SwitchTab: React.FC = () => {
                 <>
                   <FolderInput className="h-10 w-10 opacity-55" />
                   <p className="max-w-md">{t('switchEmptyFromFolder')}</p>
+                </>
+              ) : action === 'unmerge' ? (
+                <>
+                  <GitFork className="h-10 w-10 opacity-55" />
+                  <p className="max-w-md">{t('switchEmptySplit')}</p>
                 </>
               ) : (
                 <p>{t('errNoFileSelected')}</p>
@@ -879,9 +952,11 @@ export const SwitchTab: React.FC = () => {
                   }}
                 >
                   {keysName ||
-                    (action === 'fromFolder' || action === 'unmerge'
+                    (action === 'fromFolder'
                       ? t('switchKeysOptionalPack')
-                      : t('switchKeysRequired'))}
+                      : action === 'unmerge'
+                        ? t('switchKeysSplitHint')
+                        : t('switchKeysRequired'))}
                 </span>
               </div>
               <input
@@ -986,7 +1061,13 @@ export const SwitchTab: React.FC = () => {
               onClick={() => void handleSplit()}
               className="m3-filled-btn"
             >
-              {t('btnUnmerge')}
+              {splitTarget === 'base'
+                ? t('switchBtnSplitBase')
+                : splitTarget === 'update'
+                  ? t('switchBtnSplitUpdate')
+                  : splitTarget === 'dlc'
+                    ? t('switchBtnSplitDlc')
+                    : t('switchBtnSplitAll')}
             </button>
           ) : (
             <button
