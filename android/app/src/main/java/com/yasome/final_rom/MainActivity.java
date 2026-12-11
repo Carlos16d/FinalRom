@@ -646,6 +646,11 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public String inspectNativeSwitchPackages(String uriStr, String name, String keysText) {
+            return FinalRomSwitchEngine.inspectSplitPackages(getApplicationContext(), Uri.parse(uriStr), name, keysText);
+        }
+
+        @JavascriptInterface
         public void startNative3dsJob(String jobId, String action, String uriStr, String outputName, String keysText, boolean trim) {
             AtomicBoolean cancelled = new AtomicBoolean(false);
             activeJobs.put(jobId, cancelled);

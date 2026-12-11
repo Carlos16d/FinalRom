@@ -52,6 +52,17 @@ export interface SwitchFolderPackResult {
 
 export type SwitchSplitTarget = 'all' | 'base' | 'update' | 'dlc';
 
+export interface SwitchSplitPackageInfo {
+  id: string;
+  kind: 'base' | 'update' | 'dlc';
+  titleIdHex: string;
+  version: number;
+  title: string;
+  outputName: string;
+  totalBytes: number;
+  memberCount: number;
+}
+
 export interface SwitchSplitOutputItem {
   outputBlob: Blob;
   outputName: string;
@@ -403,7 +414,7 @@ async function parseSwitchNca(
   );
   const header = decryptNcaHeader(rawHeader, headerKey);
   const contentType = header[0x205];
-  if (contentType !== 0 && contentType !== 2) return null; // Program (0) or Control (2) NCAs
+  if (contentType !== 0 && contentType !== 1 && contentType !== 2) return null; // Program (0), Meta (1), Control (2) NCAs
 
   const kaekIndex = header[0x207];
   const titleIdHex = readU64LEBigInt(header, 0x210).toString(16).padStart(16, '0');
@@ -430,6 +441,7 @@ async function parseSwitchNca(
       const rightsHex = bytesToHex(rightsId);
       const encTitleKey = ticketMap.get(rightsHex);
       if (!encTitleKey) {
+        if (contentType === 1 || contentType === 2) return null;
         throw new Error(
           `Missing .tik ticket for title rights ID ${rightsHex}. Make sure the full NSP is provided.`,
         );
@@ -920,6 +932,8 @@ export async function extractSwitchExeFsRomFsZip(
 
   const programNcas: ParsedNcaInfo[] = [];
   const controlNcas: ParsedNcaInfo[] = [];
+  const metaNcas: ParsedNcaInfo[] = [];
+  const ncaByLowerName = new Map<string, ParsedNcaInfo>();
   for (const ref of ncaRefs) {
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
     const parsed = await parseSwitchNca(
@@ -931,7 +945,9 @@ export async function extractSwitchExeFsRomFsZip(
       ticketMap,
     );
     if (!parsed) continue;
+    ncaByLowerName.set(ref.name.toLowerCase(), parsed);
     if (parsed.contentType === 0) programNcas.push(parsed);
+    else if (parsed.contentType === 1) metaNcas.push(parsed);
     else if (parsed.contentType === 2 && parsed.romfsSection) controlNcas.push(parsed);
   }
 
@@ -939,10 +955,83 @@ export async function extractSwitchExeFsRomFsZip(
     throw new Error('No Program NCA found inside the selected NSP/XCI files.');
   }
 
-  const baseNca = programNcas.find((n) => !n.isUpdateBktr) ?? null;
-  const updateNca = programNcas.find((n) => n.isUpdateBktr) ?? null;
+  let cnmtBaseProg: ParsedNcaInfo | null = null;
+  let cnmtBaseCtrl: ParsedNcaInfo | null = null;
+  let cnmtUpdProg: ParsedNcaInfo | null = null;
+  let cnmtUpdCtrl: ParsedNcaInfo | null = null;
+  let bestUpdVer = -1;
 
-  if (updateNca && !baseNca) {
+  for (const m of metaNcas) {
+    if (!m.exefsSection) continue;
+    try {
+      const pfsSec = m.exefsSection;
+      const pfsPrefix = await readNcaSectionSlice(m, pfsSec, pfsSec.pfs0Offset, 0x10);
+      if (String.fromCharCode(pfsPrefix[0], pfsPrefix[1], pfsPrefix[2], pfsPrefix[3]) !== 'PFS0') continue;
+      const fCount = readU32LE(pfsPrefix, 4);
+      const strSize = readU32LE(pfsPrefix, 8);
+      const tblSize = fCount * 0x18 + strSize;
+      const tbl = await readNcaSectionSlice(m, pfsSec, pfsSec.pfs0Offset + 0x10, tblSize);
+      const strBytes = tbl.subarray(fCount * 0x18);
+      const dataBase = pfsSec.pfs0Offset + 0x10 + tblSize;
+      let cnmtBytes: Uint8Array | null = null;
+      for (let i = 0; i < fCount; i++) {
+        const fOff = readU64LE(tbl, i * 0x18);
+        const fSz = readU64LE(tbl, i * 0x18 + 8);
+        const nOff = readU32LE(tbl, i * 0x18 + 16);
+        const fn = readCString(strBytes, nOff);
+        if (fn.toLowerCase().endsWith('.cnmt') && fSz >= 0x20) {
+          cnmtBytes = await readNcaSectionSlice(m, pfsSec, dataBase + fOff, fSz);
+          break;
+        }
+      }
+      if (!cnmtBytes || cnmtBytes.length < 0x20) continue;
+
+      const tid = readU64LEBigInt(cnmtBytes, 0x00);
+      const ver = readU32LE(cnmtBytes, 0x08);
+      const rawType = cnmtBytes[0x0c];
+      const extSize = readU16LE(cnmtBytes, 0x0e);
+      const cnt = readU16LE(cnmtBytes, 0x10);
+      const kind = classifyCnmtKind(rawType, tid);
+      if (kind !== 'base' && kind !== 'update') continue;
+
+      let foundProg: ParsedNcaInfo | null = null;
+      let foundCtrl: ParsedNcaInfo | null = null;
+      const tblOff = 0x20 + extSize;
+      for (let c = 0; c < cnt; c++) {
+        const recOff = tblOff + c * 0x38;
+        if (recOff + 0x38 > cnmtBytes.length) break;
+        const cid = bytesToHex(cnmtBytes.subarray(recOff + 0x20, recOff + 0x30));
+        const recType = cnmtBytes[recOff + 0x36];
+        const hit = ncaByLowerName.get(`${cid}.nca`);
+        if (!hit) continue;
+        if (recType === 1 && !foundProg) foundProg = hit;
+        else if (recType === 3 && !foundCtrl) foundCtrl = hit;
+      }
+      if (kind === 'base' && foundProg && !cnmtBaseProg) {
+        cnmtBaseProg = foundProg;
+        cnmtBaseCtrl = foundCtrl;
+      } else if (kind === 'update' && foundProg && ver >= bestUpdVer) {
+        bestUpdVer = ver;
+        cnmtUpdProg = foundProg;
+        cnmtUpdCtrl = foundCtrl;
+      }
+    } catch {
+      // Ignore optional .cnmt parse issues and fall back to NCA headers
+    }
+  }
+
+  let baseNca: ParsedNcaInfo | null = cnmtBaseProg;
+  let updateNca: ParsedNcaInfo | null = cnmtUpdProg;
+  for (const n of programNcas) {
+    const looksPatch = n.isUpdateBktr || n.titleIdHex.endsWith('800');
+    if (!looksPatch && !baseNca) baseNca = n;
+    else if (looksPatch && !updateNca) updateNca = n;
+  }
+  if (baseNca === updateNca) baseNca = null;
+  if (!baseNca && updateNca) {
+    baseNca = programNcas.find((n) => n !== updateNca) ?? null;
+  }
+  if (updateNca?.isUpdateBktr && !baseNca) {
     throw new Error(
       'Only an Update NCA was detected. Please include the Base game NSP/XCI along with the Update NSP.',
     );
@@ -999,19 +1088,20 @@ export async function extractSwitchExeFsRomFsZip(
     }
   }
 
-  // 2. Plan RomFS (sorted by physical/virtual offset for maximum sequential throughput)
-  const targetRomfsNca = updateNca ?? baseNca!;
-  if (wantRomfs && targetRomfsNca.romfsSection) {
-    onProgress?.(updateNca ? 'Applying Update BKTR & indexing RomFS...' : 'Indexing RomFS...', 0.14);
+  // 2. Plan RomFS (falls back to Base RomFS cleanly when Update is ExeFS-only)
+  const activeRomfsUpd = updateNca?.romfsSection ? updateNca : null;
+  const targetRomfsNca = activeRomfsUpd ?? baseNca!;
+  if (wantRomfs && targetRomfsNca?.romfsSection) {
+    onProgress?.(activeRomfsUpd ? 'Applying Update & indexing RomFS...' : 'Indexing RomFS...', 0.14);
     let indirectBuckets: BktrBucket<IndirectBucketEntry>[] = [];
     let ctrExBuckets: BktrBucket<AesCtrExBucketEntry>[] = [];
 
-    if (updateNca?.isUpdateBktr && updateNca.romfsSection) {
-      indirectBuckets = await parseBktrIndirectBuckets(updateNca, updateNca.romfsSection);
-      ctrExBuckets = await parseBktrAesCtrExBuckets(updateNca, updateNca.romfsSection);
+    if (activeRomfsUpd?.isUpdateBktr && activeRomfsUpd.romfsSection) {
+      indirectBuckets = await parseBktrIndirectBuckets(activeRomfsUpd, activeRomfsUpd.romfsSection);
+      ctrExBuckets = await parseBktrAesCtrExBuckets(activeRomfsUpd, activeRomfsUpd.romfsSection);
     }
 
-    const readRomfs = createRomfsReader(baseNca, updateNca, indirectBuckets, ctrExBuckets);
+    const readRomfs = createRomfsReader(baseNca, activeRomfsUpd, indirectBuckets, ctrExBuckets);
     const hdr = await readRomfs(0, 0x50);
     const dirMetaOff = readU64LE(hdr, 0x18);
     const dirMetaSize = readU64LE(hdr, 0x20);
@@ -1073,7 +1163,7 @@ export async function extractSwitchExeFsRomFsZip(
           rf.offset,
           rf.size,
           baseNca,
-          updateNca,
+          activeRomfsUpd,
           indirectBuckets,
           ctrExBuckets,
         ),
@@ -1081,13 +1171,16 @@ export async function extractSwitchExeFsRomFsZip(
     }
   }
 
-  // 2b. Plan Control NCA entries (control.nacp + icon_*.dat) when extracting full folder
-  if (wantExefs && wantRomfs && controlNcas.length > 0) {
-    let ctrlNca = controlNcas[0];
+  // 2b. Plan Control NCA entries (control.nacp + icon_*.dat) preferring Update Control when extracting full folder
+  let ctrlNca = cnmtUpdCtrl ?? cnmtBaseCtrl;
+  if (!ctrlNca && controlNcas.length > 0) {
+    ctrlNca = controlNcas[0];
     if (updateNca) {
       const fromUpdateFile = controlNcas.find((c) => c.file === updateNca.file);
       ctrlNca = fromUpdateFile ?? controlNcas[controlNcas.length - 1];
     }
+  }
+  if (wantExefs && wantRomfs && ctrlNca) {
     const cSec = ctrlNca.romfsSection;
     if (cSec) {
       try {
@@ -2456,18 +2549,20 @@ function sanitizeSafeName(name: string): string {
   return (name || 'switch-game').replace(/[\\/:*?"<>|]/g, '_').trim() || 'switch-game';
 }
 
-export async function splitSwitchPackage(
+interface ScannedSplitGroup extends SwitchSplitPackageInfo {
+  titleId: bigint;
+  members: SwitchContainerEntry[];
+}
+
+async function scanSwitchSplitPackages(
   file: File,
   prodKeysText: string,
-  splitTarget: SwitchSplitTarget = 'all',
-  onProgress?: (msg: string, fraction: number) => void,
   signal?: AbortSignal,
-): Promise<SwitchSplitResult> {
+): Promise<ScannedSplitGroup[]> {
   if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
   const prodKeys = prodKeysText ? parseProdKeysMap(prodKeysText) : new Map<string, Uint8Array>();
   const headerKey = prodKeys.get('header_key');
 
-  onProgress?.('Scanning NSP entries...', 0.05);
   const entries = await readPfs0Entries(file);
 
   const entryByLowerName = new Map<string, SwitchContainerEntry>();
@@ -2544,6 +2639,7 @@ export async function splitSwitchPackage(
     return importAesCtrKey(rawKey);
   };
 
+  const ctrlTitleByLowerName = new Map<string, string>();
   let detectedTitle = '';
   for (const ctrl of ctrlNcas) {
     try {
@@ -2582,7 +2678,11 @@ export async function splitSwitchPackage(
             if (fName.toLowerCase() === 'control.nacp' && fDataSz >= 0x300) {
               const nacp = await readRange(dStart + fDataOff, 0x300);
               const cand = extractTitleFromNacpBytes(nacp);
-              if (cand) { detectedTitle = cand; return; }
+              if (cand) {
+                ctrlTitleByLowerName.set(ctrl.entry.name.toLowerCase(), cand);
+                if (!detectedTitle) detectedTitle = cand;
+                return;
+              }
             }
             fCur = fNext;
           }
@@ -2592,7 +2692,6 @@ export async function splitSwitchPackage(
         }
       };
       await walk(0);
-      if (detectedTitle) break;
     } catch {
       // Ignore optional title probe failure
     }
@@ -2602,13 +2701,7 @@ export async function splitSwitchPackage(
   const stem = dot === -1 ? file.name : file.name.slice(0, dot);
   const baseDisplayName = sanitizeSafeName(detectedTitle || cleanSwitchTitleForNacp(stem));
   const usedNames = new Set<string>();
-  const allPackages: Array<{
-    kind: 'base' | 'update' | 'dlc';
-    titleIdHex: string;
-    version: number;
-    outputName: string;
-    members: SwitchContainerEntry[];
-  }> = [];
+  const allPackages: ScannedSplitGroup[] = [];
 
   for (const meta of metaNcas) {
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
@@ -2660,6 +2753,7 @@ export async function splitSwitchPackage(
     const groupRights = new Set<string>();
     if (meta.rightsHex) groupRights.add(meta.rightsHex);
 
+    let pkgTitle = '';
     const tblOff = 0x20 + extSize;
     for (let c = 0; c < contentCount; c++) {
       const recOff = tblOff + c * 0x38;
@@ -2671,6 +2765,8 @@ export async function splitSwitchPackage(
         groupMembers.set(ce.name, ce);
         const subMeta = ncaByLowerName.get(ncaKey);
         if (subMeta?.rightsHex) groupRights.add(subMeta.rightsHex);
+        const ctTitle = ctrlTitleByLowerName.get(ncaKey);
+        if (!pkgTitle && ctTitle) pkgTitle = ctTitle;
       }
     }
     groupMembers.set(meta.entry.name, meta.entry);
@@ -2696,27 +2792,74 @@ export async function splitSwitchPackage(
       }
     }
 
+    if (!pkgTitle) pkgTitle = baseDisplayName;
+    const safePkgTitle = sanitizeSafeName(pkgTitle);
     const kindTag = kind === 'base' ? 'Base' : kind === 'update' ? 'Update' : 'DLC';
     const tidUpper = tidHexLower.toUpperCase();
-    let outName = `${baseDisplayName} [${kindTag}][${tidUpper}][v${version}].nsp`;
+    let outName = `${safePkgTitle} [${kindTag}][${tidUpper}][v${version}].nsp`;
     let dedup = 2;
     while (usedNames.has(outName.toLowerCase())) {
-      outName = `${baseDisplayName} [${kindTag}][${tidUpper}][v${version}]_${dedup}.nsp`;
+      outName = `${safePkgTitle} [${kindTag}][${tidUpper}][v${version}]_${dedup}.nsp`;
       dedup++;
     }
     usedNames.add(outName.toLowerCase());
 
+    const memberArr = Array.from(groupMembers.values());
+    const totalBytes = memberArr.reduce((s, m) => s + m.size, 0);
+
     allPackages.push({
+      id: meta.entry.name,
       kind,
+      titleId: tid,
       titleIdHex: tidHexLower,
       version,
+      title: pkgTitle,
       outputName: outName,
-      members: Array.from(groupMembers.values()),
+      totalBytes,
+      memberCount: memberArr.length,
+      members: memberArr,
     });
   }
 
-  const selected = allPackages.filter((g) => splitTarget === 'all' || g.kind === splitTarget);
+  allPackages.sort((a, b) => {
+    const rank = (k: 'base' | 'update' | 'dlc') => (k === 'base' ? 0 : k === 'update' ? 1 : 2);
+    const dr = rank(a.kind) - rank(b.kind);
+    if (dr !== 0) return dr;
+    if (a.titleId !== b.titleId) return a.titleId < b.titleId ? -1 : 1;
+    return a.version - b.version;
+  });
+
+  return allPackages;
+}
+
+export async function inspectSwitchPackages(
+  file: File,
+  prodKeysText: string,
+): Promise<SwitchSplitPackageInfo[]> {
+  const groups = await scanSwitchSplitPackages(file, prodKeysText);
+  return groups.map(({ titleId: _tid, members: _m, ...info }) => info);
+}
+
+export async function splitSwitchPackage(
+  file: File,
+  prodKeysText: string,
+  splitTarget: SwitchSplitTarget | string[] = 'all',
+  onProgress?: (msg: string, fraction: number) => void,
+  signal?: AbortSignal,
+): Promise<SwitchSplitResult> {
+  onProgress?.('Scanning NSP entries...', 0.05);
+  const allPackages = await scanSwitchSplitPackages(file, prodKeysText, signal);
+
+  const selectedIdSet = Array.isArray(splitTarget)
+    ? new Set(splitTarget.map((id) => id.toLowerCase()))
+    : null;
+  const selected = allPackages.filter((g) => {
+    if (selectedIdSet) return selectedIdSet.has(g.id.toLowerCase());
+    return splitTarget === 'all' || g.kind === splitTarget;
+  });
+
   if (selected.length === 0) {
+    if (selectedIdSet) throw new Error('No packages selected to extract.');
     if (splitTarget === 'base') throw new Error('No Base game found inside this .nsp.');
     if (splitTarget === 'update') throw new Error('No Update found inside this .nsp.');
     if (splitTarget === 'dlc') throw new Error('No DLC found inside this .nsp.');

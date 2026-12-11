@@ -60,6 +60,21 @@ export interface NativeSwitchInspection {
   error?: string;
 }
 
+export interface NativeSwitchPackagesInspection {
+  packages?: Array<{
+    id: string;
+    kind: 'base' | 'update' | 'dlc';
+    titleIdHex: string;
+    version: number;
+    title: string;
+    outputName: string;
+    totalBytes: number;
+    memberCount: number;
+  }>;
+  error?: string;
+  needsKeys?: boolean;
+}
+
 export interface NativePatchCheck {
   label: string;
   outcome: 'passed' | 'skipped';
@@ -84,6 +99,7 @@ export interface FinalRomAndroidInterface {
   verifyNativePatch?(patchUri: string, patchName: string, romUri: string): string;
   inspectNativeXbox?(uri: string): string;
   inspectNativeSwitch?(uri: string, name: string): string;
+  inspectNativeSwitchPackages?(uri: string, name: string, keysText: string): string;
   startNative3dsJob?(
     jobId: string,
     action: string,
@@ -399,6 +415,24 @@ export function inspectNativeSwitch(uri: string, name: string): NativeSwitchInsp
   }
 }
 
+export function inspectNativeSwitchPackages(
+  uri: string,
+  name: string,
+  keysText: string,
+): NativeSwitchPackagesInspection {
+  if (!isNativeAndroid() || !window.FinalRomAndroid?.inspectNativeSwitchPackages) {
+    return { error: 'Native Switch package inspector unavailable' };
+  }
+  try {
+    const raw = window.FinalRomAndroid.inspectNativeSwitchPackages(uri, name, keysText);
+    return raw
+      ? (JSON.parse(raw) as NativeSwitchPackagesInspection)
+      : { error: 'Inspection failed' };
+  } catch {
+    return { error: 'Inspection failed' };
+  }
+}
+
 function makeJobId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
@@ -573,7 +607,7 @@ export function runNativeSwitchJob(params: {
   names: string[];
   outputName: string;
   keysText?: string | null;
-  extractTarget?: 'both' | 'exefs' | 'romfs' | 'all' | 'base' | 'update' | 'dlc';
+  extractTarget?: 'both' | 'exefs' | 'romfs' | 'all' | 'base' | 'update' | 'dlc' | string;
   signal?: AbortSignal;
   onProgress?: (fraction: number, message: string) => void;
 }): Promise<{

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   extractSwitchExeFsRomFsZip,
+  inspectSwitchPackages,
   packFolderToNsp,
   readPfs0Entries,
   splitSwitchPackage,
@@ -515,7 +516,21 @@ test('splitSwitchPackage extracts Base, Update, and DLC into standalone NSPs and
     type: 'application/octet-stream',
   });
 
-  // 1) All 3 packages
+  // 1) Inspect packages order, metadata, and sizes
+  const inspected = await inspectSwitchPackages(superFile, prodKeysText);
+  assert.equal(inspected.length, 3);
+  assert.deepEqual(
+    inspected.map((p) => p.kind),
+    ['base', 'update', 'dlc'],
+  );
+  assert.equal(inspected[0].id, 'aaaa0000000000000000000000000001.cnmt.nca');
+  assert.equal(inspected[1].id, 'bbbb0000000000000000000000000002.cnmt.nca');
+  assert.equal(inspected[2].id, 'cccc0000000000000000000000000003.cnmt.nca');
+  assert.equal(inspected[1].version, 65536);
+  assert.ok(inspected[1].totalBytes > 0);
+  assert.equal(inspected[1].memberCount, 4);
+
+  // 2) All 3 packages
   const splitAll = await splitSwitchPackage(superFile, prodKeysText, 'all');
   assert.equal(splitAll.outputs.length, 3);
   assert.deepEqual(
@@ -548,7 +563,23 @@ test('splitSwitchPackage extracts Base, Update, and DLC into standalone NSPs and
   ]);
   assert.ok(splitAll.outputs[2].outputName.includes('[DLC]'));
 
-  // 2) Target filtering
+  // 3) Manual ID array selection extracts only checked packages
+  const selectedUpdDlc = await splitSwitchPackage(superFile, prodKeysText, [
+    inspected[1].id,
+    inspected[2].id,
+  ]);
+  assert.equal(selectedUpdDlc.outputs.length, 2);
+  assert.deepEqual(
+    selectedUpdDlc.outputs.map((o) => o.kind),
+    ['update', 'dlc'],
+  );
+
+  await assert.rejects(
+    () => splitSwitchPackage(superFile, prodKeysText, []),
+    /No packages selected/,
+  );
+
+  // 4) Legacy target filtering still works
   const onlyBase = await splitSwitchPackage(superFile, prodKeysText, 'base');
   assert.equal(onlyBase.outputs.length, 1);
   assert.equal(onlyBase.outputs[0].kind, 'base');
@@ -561,10 +592,64 @@ test('splitSwitchPackage extracts Base, Update, and DLC into standalone NSPs and
   assert.equal(onlyDlc.outputs.length, 1);
   assert.equal(onlyDlc.outputs[0].kind, 'dlc');
 
-  // 3) Missing prod.keys for encrypted headers throws clear error
+  // 5) Missing prod.keys for encrypted headers throws clear error
   await assert.rejects(
     () => splitSwitchPackage(superFile, '', 'all'),
     /prod\.keys \(header_key\)/,
   );
 });
+
+test('extractSwitchExeFsRomFsZip applies non-BKTR full-RomFS Update instead of falling back to Base size', async () => {
+  const headerKeyHex = '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
+  const prodKeysText = `header_key = ${headerKeyHex}\n`;
+
+  const baseTid = 0x01007ef00011e000n;
+  const updTid = 0x01007ef00011e800n;
+
+  const baseExe = deterministicBytes(512, 11);
+  const baseRom = deterministicBytes(1024, 22);
+  const basePack = await packFolderToNsp(
+    [
+      makeFile('Game_folder/exefs/main.npdm', makeNpdm(baseTid)),
+      makeFile('Game_folder/exefs/main', baseExe),
+      makeFile('Game_folder/romfs/data.bin', baseRom),
+    ],
+    'Game_folder',
+    undefined,
+    undefined,
+    prodKeysText,
+  );
+
+  const updExe = deterministicBytes(768, 33);
+  const updRom = deterministicBytes(32768, 44);
+  const updPack = await packFolderToNsp(
+    [
+      makeFile('Update_folder/exefs/main.npdm', makeNpdm(updTid)),
+      makeFile('Update_folder/exefs/main', updExe),
+      makeFile('Update_folder/romfs/data.bin', updRom),
+      makeFile('Update_folder/romfs/patch_extra.bin', deterministicBytes(8192, 55)),
+    ],
+    'Update_folder',
+    undefined,
+    undefined,
+    prodKeysText,
+  );
+
+  const baseFile = new File([basePack.outputBlob], 'GameBase.nsp', { type: 'application/octet-stream' });
+  const updFile = new File([updPack.outputBlob], 'GameUpdate.nsp', { type: 'application/octet-stream' });
+
+  const extracted = await extractSwitchExeFsRomFsZip(
+    [baseFile, updFile],
+    prodKeysText,
+    undefined,
+    undefined,
+    'both',
+  );
+  assert.equal(extracted.appliedUpdate, true);
+  const zipMap = parseStoreZip(new Uint8Array(await extracted.outputBlob.arrayBuffer()));
+  assert.deepEqual(zipMap.get('GameBase/exefs/main'), updExe);
+  assert.deepEqual(zipMap.get('GameBase/romfs/data.bin'), updRom);
+  assert.equal(zipMap.get('GameBase/romfs/patch_extra.bin')?.length, 8192);
+});
+
 
