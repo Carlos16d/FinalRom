@@ -1049,28 +1049,30 @@ public final class FinalRomSwitchEngine {
                     if (decHdr[r] != 0) { hasRightsId = true; break; }
                 }
 
-                byte[] ctrKey;
-                if (hasRightsId) {
-                    String rightsHex = bytesToHex(decHdr, 0x230, 16);
-                    byte[] encTitleKey = ticketMap.get(rightsHex);
-                    if (encTitleKey == null) {
-                        throw new IllegalArgumentException("Missing .tik ticket for rights ID " + rightsHex);
-                    }
-                    ctrKey = aesEcb(deriveTitleKek(prodKeys, mKeyIdx), encTitleKey, Cipher.DECRYPT_MODE);
-                } else {
-                    byte[] kaek = deriveKeyAreaKey(prodKeys, kaekIdx, mKeyIdx);
-                    ctrKey = aesEcb(kaek, Arrays.copyOfRange(decHdr, 0x320, 0x330), Cipher.DECRYPT_MODE);
-                }
-
                 ProgramNca p = new ProgramNca();
                 p.uri = ref.uri;
                 p.ncaStart = ref.offset;
-                p.rawCtrKey = ctrKey;
                 for (int s = 0; s < 4; s++) {
                     NcaSec sec = parseNcaSec(decHdr, s);
                     if (sec == null) continue;
                     if (sec.fsType == 1 && sec.hashType == 2 && p.exefs == null) p.exefs = sec;
                     else if (sec.fsType == 0 && sec.hashType == 3 && p.romfs == null) p.romfs = sec;
+                }
+
+                boolean needsCrypto = (p.exefs != null && p.exefs.encType != 1)
+                    || (p.romfs != null && p.romfs.encType != 1);
+                if (needsCrypto) {
+                    if (hasRightsId) {
+                        String rightsHex = bytesToHex(decHdr, 0x230, 16);
+                        byte[] encTitleKey = ticketMap.get(rightsHex);
+                        if (encTitleKey == null) {
+                            throw new IllegalArgumentException("Missing .tik ticket for rights ID " + rightsHex);
+                        }
+                        p.rawCtrKey = aesEcb(deriveTitleKek(prodKeys, mKeyIdx), encTitleKey, Cipher.DECRYPT_MODE);
+                    } else {
+                        byte[] kaek = deriveKeyAreaKey(prodKeys, kaekIdx, mKeyIdx);
+                        p.rawCtrKey = aesEcb(kaek, Arrays.copyOfRange(decHdr, 0x320, 0x330), Cipher.DECRYPT_MODE);
+                    }
                 }
                 p.isUpdateBktr = p.romfs != null && p.romfs.encType == 4;
                 programs.add(p);
@@ -1801,14 +1803,129 @@ public final class FinalRomSwitchEngine {
     private static byte[] buildNca3BaseHeader(int contentType, long titleId, long ncaSize) {
         byte[] hdr = new byte[0xc00];
         hdr[0x200] = 'N'; hdr[0x201] = 'C'; hdr[0x202] = 'A'; hdr[0x203] = '3';
-        hdr[0x204] = 0;
+        hdr[0x204] = 0; // Download distribution
         hdr[0x205] = (byte) contentType;
-        hdr[0x206] = 0;
-        hdr[0x207] = 0;
-        writeU64LE(hdr, 0x210, titleId);
-        writeU64LE(hdr, 0x218, ncaSize);
-        hdr[0x220] = 0;
+        hdr[0x206] = 0; // KeyGenerationOld
+        hdr[0x207] = 0; // KeyAreaEncryptionKeyIndex
+        writeU64LE(hdr, 0x208, ncaSize); // ContentSize
+        writeU64LE(hdr, 0x210, titleId); // ProgramId
+        writeU32LE(hdr, 0x218, 0); // ContentIndex
+        writeU32LE(hdr, 0x21c, 0x000C1100L); // SdkAddonVersion
+        hdr[0x220] = 0; // KeyGeneration
         return hdr;
+    }
+
+    private static void populateNca3SectionHashes(byte[] plainHeader) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        for (int i = 0; i < 4; i++) {
+            int tblOff = 0x240 + i * 16;
+            long startSec = readU32LE(plainHeader, tblOff);
+            long endSec = readU32LE(plainHeader, tblOff + 4);
+            long enabled = readU32LE(plainHeader, tblOff + 8);
+            if (enabled != 0 || startSec != 0 || endSec != 0) {
+                md.reset();
+                md.update(plainHeader, 0x400 + i * 0x200, 0x200);
+                System.arraycopy(md.digest(), 0, plainHeader, 0x280 + i * 0x20, 32);
+            }
+        }
+    }
+
+    private static byte[] buildSynthesizedNacp(String title, long titleId) {
+        byte[] nacp = new byte[0x4000];
+        String safeTitle = (title == null || title.trim().isEmpty()) ? "Switch Title" : title.trim();
+        byte[] titleBytes = safeTitle.getBytes(StandardCharsets.UTF_8);
+        if (titleBytes.length > 0x1ff) titleBytes = Arrays.copyOf(titleBytes, 0x1ff);
+        byte[] pubBytes = "FinalROM".getBytes(StandardCharsets.UTF_8);
+        for (int lang = 0; lang < 16; lang++) {
+            int base = lang * 0x300;
+            System.arraycopy(titleBytes, 0, nacp, base, titleBytes.length);
+            System.arraycopy(pubBytes, 0, nacp, base + 0x200, pubBytes.length);
+        }
+        nacp[0x3025] = 0; // StartupUserAccount = None
+        writeU32LE(nacp, 0x302c, 0x0000ffffL); // SupportedLanguageFlag (all 16)
+        nacp[0x3034] = 0; // Screenshot = Allow
+        nacp[0x3035] = 2; // VideoCapture = Enable
+        writeU64LE(nacp, 0x3038, titleId); // PresenceGroupId
+        Arrays.fill(nacp, 0x3040, 0x3060, (byte) 0xff); // RatingAge = -1 (unrated)
+        byte[] verBytes = "1.0.0".getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(verBytes, 0, nacp, 0x3060, verBytes.length); // DisplayVersion
+        long baseTitleId = titleId & 0xfffffffffffff000L;
+        writeU64LE(nacp, 0x3070, baseTitleId + 0x1000L); // AddOnContentBaseId
+        writeU64LE(nacp, 0x3078, titleId); // SaveDataOwnerId
+        writeU64LE(nacp, 0x3080, 0x400000L); // UserAccountSaveDataSize (4 MiB)
+        writeU64LE(nacp, 0x3088, 0x400000L); // UserAccountSaveDataJournalSize (4 MiB)
+        writeU64LE(nacp, 0x30b0, titleId); // LocalCommunicationId[0]
+        nacp[0x30f0] = 2; // LogoType = Nintendo
+        nacp[0x30f1] = 0; // LogoHandling = Auto
+        return nacp;
+    }
+
+    private static byte[] buildSmallPfs0NcaBytes(
+        int contentType,
+        long titleId,
+        List<String> names,
+        List<byte[]> payloads,
+        byte[] headerKey
+    ) throws Exception {
+        List<Long> sizes = new ArrayList<>(payloads.size());
+        long filesSum = 0;
+        for (byte[] p : payloads) {
+            sizes.add((long) p.length);
+            filesSum += p.length;
+        }
+        byte[] pfsHdr = buildAlignedPfs0Header(names, sizes);
+        int pfsSize = pfsHdr.length + (int) filesSum;
+        byte[] pfsData = new byte[pfsSize];
+        System.arraycopy(pfsHdr, 0, pfsData, 0, pfsHdr.length);
+        int pos = pfsHdr.length;
+        for (byte[] p : payloads) {
+            System.arraycopy(p, 0, pfsData, pos, p.length);
+            pos += p.length;
+        }
+
+        int blockSize = 0x10000;
+        int blockCount = Math.max(1, (pfsSize + blockSize - 1) / blockSize);
+        byte[] hashTbl = new byte[blockCount * 32];
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        for (int b = 0; b < blockCount; b++) {
+            int off = b * blockSize;
+            int len = Math.max(0, Math.min(blockSize, pfsSize - off));
+            md.reset();
+            if (len > 0) md.update(pfsData, off, len);
+            System.arraycopy(md.digest(), 0, hashTbl, b * 32, 32);
+        }
+
+        int hashPadLen = (int) alignUp(hashTbl.length, 0x200);
+        long secPadLen = alignUp((long) hashPadLen + pfsSize, 0x200);
+        long ncaSize = 0xc00L + secPadLen;
+
+        byte[] plainHdr = buildNca3BaseHeader(contentType, titleId, ncaSize);
+        writeU32LE(plainHdr, 0x240, 0xc00 / 0x200);
+        writeU32LE(plainHdr, 0x244, ncaSize / 0x200);
+        writeU32LE(plainHdr, 0x248, 1);
+
+        writeU16LE(plainHdr, 0x400, 2);
+        plainHdr[0x402] = 1; // PFS0
+        plainHdr[0x403] = 2; // HierarchicalSha256
+        plainHdr[0x404] = 1; // None
+        System.arraycopy(sha256Single(hashTbl), 0, plainHdr, 0x408, 32);
+        writeU32LE(plainHdr, 0x428, blockSize);
+        writeU32LE(plainHdr, 0x42c, 2);
+        writeU64LE(plainHdr, 0x430, 0);
+        writeU64LE(plainHdr, 0x438, hashTbl.length);
+        writeU64LE(plainHdr, 0x440, hashPadLen);
+        writeU64LE(plainHdr, 0x448, pfsSize);
+        populateNca3SectionHashes(plainHdr);
+
+        byte[] finalHdr = (headerKey != null && headerKey.length >= 32)
+            ? encryptNca3Header(plainHdr, headerKey)
+            : plainHdr;
+
+        byte[] ncaBytes = new byte[(int) ncaSize];
+        System.arraycopy(finalHdr, 0, ncaBytes, 0, 0xc00);
+        System.arraycopy(hashTbl, 0, ncaBytes, 0xc00, hashTbl.length);
+        System.arraycopy(pfsData, 0, ncaBytes, 0xc00 + hashPadLen, pfsSize);
+        return ncaBytes;
     }
 
     private static long parseTitleIdFromNpdm(ContentResolver resolver, InputNode npdm) {
@@ -1892,15 +2009,17 @@ public final class FinalRomSwitchEngine {
 
         List<InputNode> exefsFiles = new ArrayList<>();
         List<InputNode> romfsFiles = new ArrayList<>();
+        List<InputNode> controlFiles = new ArrayList<>();
         Map<String, InputNode> rawMap = new LinkedHashMap<>();
 
         for (InputNode n : allNodes) {
             String rel = n.relPath.replace('\\', '/');
             String[] parts = rel.split("/");
-            int exIdx = -1, rmIdx = -1;
+            int exIdx = -1, rmIdx = -1, ctIdx = -1;
             for (int i = 0; i < parts.length; i++) {
                 if ("exefs".equalsIgnoreCase(parts[i]) && exIdx == -1) exIdx = i;
                 else if ("romfs".equalsIgnoreCase(parts[i]) && rmIdx == -1) rmIdx = i;
+                else if ("control".equalsIgnoreCase(parts[i]) && ctIdx == -1) ctIdx = i;
             }
             if (exIdx != -1 && exIdx + 1 < parts.length) {
                 StringBuilder sb = new StringBuilder();
@@ -1922,6 +2041,18 @@ public final class FinalRomSwitchEngine {
                 if (sb.length() > 0) {
                     romfsFiles.add(new InputNode(sb.toString(), n.baseName, n.diskFile, n.safUri, n.size));
                 }
+            } else if ((ctIdx != -1 && ctIdx + 1 < parts.length) || "control.nacp".equalsIgnoreCase(n.baseName)) {
+                String cName = n.baseName;
+                if (ctIdx != -1 && ctIdx + 1 < parts.length) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = ctIdx + 1; i < parts.length; i++) {
+                        if (parts[i].isEmpty()) continue;
+                        if (sb.length() > 0) sb.append('/');
+                        sb.append(parts[i]);
+                    }
+                    if (sb.length() > 0) cName = sb.toString();
+                }
+                controlFiles.add(new InputNode(cName, n.baseName, n.diskFile, n.safUri, n.size));
             }
             if (!rawMap.containsKey(n.baseName)) {
                 rawMap.put(n.baseName, n);
@@ -2048,8 +2179,7 @@ public final class FinalRomSwitchEngine {
                     }
                 }
                 if (inBlock > 0) {
-                    byte[] z = new byte[blockSize - inBlock];
-                    md.update(z);
+                    // HierarchicalSha256 hashes only exact remaining bytes up to layer1_size
                     System.arraycopy(md.digest(), 0, exefsHashTable, curBlock * 32, 32);
                 }
 
@@ -2242,8 +2372,11 @@ public final class FinalRomSwitchEngine {
                 long dirMetaOff = dirHashOff + dirHashTable.length;
                 long fileHashOff = dirMetaOff + dirMetaBuf.length;
                 long fileMetaOff = fileHashOff + fileHashTable.length;
-                totalRomfsSize = fileMetaOff + fileMetaBuf.length;
-                lvl5PaddedSize = alignUp(totalRomfsSize, IVFC_BLOCK);
+                long rawRomfsSize = fileMetaOff + fileMetaBuf.length;
+                // Align RomFS size to 0x4000 so Level 5 ends cleanly on an IVFC block boundary
+                totalRomfsSize = alignUp(rawRomfsSize, IVFC_BLOCK);
+                lvl5PaddedSize = totalRomfsSize;
+                int tailZeroAlign = (int) (totalRomfsSize - rawRomfsSize);
 
                 romfsHeaderBuf = new byte[0x200];
                 writeU64LE(romfsHeaderBuf, 0x00, 0x50L);
@@ -2257,7 +2390,7 @@ public final class FinalRomSwitchEngine {
                 writeU64LE(romfsHeaderBuf, 0x40, fileMetaBuf.length);
                 writeU64LE(romfsHeaderBuf, 0x48, DATA_OFFSET);
 
-                romfsTailMetaBuf = new byte[dirHashTable.length + dirMetaBuf.length + fileHashTable.length + fileMetaBuf.length];
+                romfsTailMetaBuf = new byte[dirHashTable.length + dirMetaBuf.length + fileHashTable.length + fileMetaBuf.length + tailZeroAlign];
                 int tPos = 0;
                 System.arraycopy(dirHashTable, 0, romfsTailMetaBuf, tPos, dirHashTable.length); tPos += dirHashTable.length;
                 System.arraycopy(dirMetaBuf, 0, romfsTailMetaBuf, tPos, dirMetaBuf.length); tPos += dirMetaBuf.length;
@@ -2312,14 +2445,15 @@ public final class FinalRomSwitchEngine {
             }
 
             long progNcaSize = ncaCursor;
-            writeU64LE(plainHeader, 0x218, progNcaSize);
+            writeU64LE(plainHeader, 0x208, progNcaSize);
 
-            // Fixed-length "<32hex>.nca" (36 chars) and "<32hex>.cnmt.nca" (41 chars) -> exact NSP header length!
+            // Fixed-length "<32hex>.nca" (36 chars) x2 + "<32hex>.cnmt.nca" (41 chars) -> exact NSP header length!
             String dummyProgName = "00000000000000000000000000000000.nca";
+            String dummyCtrlName = "00000000000000000000000000000001.nca";
             String dummyCnmtName = "00000000000000000000000000000000.cnmt.nca";
             long progStartInNsp = buildAlignedPfs0Header(
-                Arrays.asList(dummyProgName, dummyCnmtName),
-                Arrays.asList(0L, 0L)
+                Arrays.asList(dummyProgName, dummyCtrlName, dummyCnmtName),
+                Arrays.asList(0L, 0L, 0L)
             ).length;
 
             try (FinalRomNativeOutput out = FinalRomNativeOutput.open(ctx, outFilename, "application/octet-stream", treeUri)) {
@@ -2379,6 +2513,13 @@ public final class FinalRomSwitchEngine {
                         InputNode rf = romfsFiles.get(i);
                         long padNeeded = romfsFileDataOffsets[i] - fileDataCursor;
                         if (padNeeded > 0) {
+                            if (batchFill + padNeeded > batchBytes) {
+                                int flushed = emitter.flushFull(batchBuf, batchFill, lvl4WrittenBlocks, false);
+                                lvl4WrittenBlocks += flushed / IVFC_BLOCK;
+                                int rem = batchFill - flushed;
+                                if (rem > 0) System.arraycopy(batchBuf, flushed, batchBuf, 0, rem);
+                                batchFill = rem;
+                            }
                             Arrays.fill(batchBuf, batchFill, batchFill + (int) padNeeded, (byte) 0);
                             batchFill += (int) padNeeded;
                             fileDataCursor += padNeeded;
@@ -2481,8 +2622,9 @@ public final class FinalRomSwitchEngine {
                     }
                 }
 
-                cb.onProgress(0.92, "Finalizando NCA e CNMT…");
+                cb.onProgress(0.90, "Calculando hashes SHA-256 dos NCAs e gerando Control/CNMT…");
 
+                populateNca3SectionHashes(plainHeader);
                 Map<String, byte[]> prodKeys = prodKeysText != null ? parseProdKeys(prodKeysText) : Collections.emptyMap();
                 byte[] headerKey = prodKeys.get("header_key");
                 byte[] finalProgHeader = (headerKey != null && headerKey.length >= 32)
@@ -2492,69 +2634,95 @@ public final class FinalRomSwitchEngine {
                 outCh.position(progStartInNsp);
                 writeChannel(outCh, finalProgHeader, 0, 0xc00);
 
-                byte[] progIdBytes = Arrays.copyOf(sha256Single(finalProgHeader), 16);
+                // Compute full SHA-256 hash of entire Program NCA (required by CNMT & NSP ContentId)
+                byte[] progFullHash = out.sha256Range(progStartInNsp, progNcaSize);
+                byte[] progIdBytes = Arrays.copyOf(progFullHash, 16);
                 String progNcaName = bytesToHex(progIdBytes, 0, 16) + ".nca";
 
-                // Build minimal CNMT NCA right after Program NCA
-                byte[] cnmtBuf = new byte[0x20 + 0x10 + 0x38];
+                // Build Control NCA (ContentType = 2) with control.nacp (and optional icons)
+                List<String> ctrlNames = new ArrayList<>();
+                List<byte[]> ctrlPayloads = new ArrayList<>();
+                boolean hasNacp = false;
+                Collections.sort(controlFiles, Comparator.comparing(c -> c.relPath));
+                for (InputNode cf : controlFiles) {
+                    if (cf.size <= 0 || cf.size > 4 * 1024 * 1024) continue;
+                    String cname = cf.baseName;
+                    byte[] bytes = cf.readSlice(resolver, 0, (int) cf.size);
+                    if ("control.nacp".equalsIgnoreCase(cname)) {
+                        hasNacp = true;
+                        if (bytes.length != 0x4000) bytes = Arrays.copyOf(bytes, 0x4000);
+                        cname = "control.nacp";
+                    }
+                    ctrlNames.add(cname);
+                    ctrlPayloads.add(bytes);
+                }
+                if (!hasNacp) {
+                    ctrlNames.add(0, "control.nacp");
+                    ctrlPayloads.add(0, buildSynthesizedNacp(rawStem, titleId));
+                }
+                byte[] ctrlNcaBytes = buildSmallPfs0NcaBytes(2, titleId, ctrlNames, ctrlPayloads, headerKey);
+                long ctrlNcaSize = ctrlNcaBytes.length;
+                byte[] ctrlFullHash = sha256Single(ctrlNcaBytes);
+                byte[] ctrlIdBytes = Arrays.copyOf(ctrlFullHash, 16);
+                String ctrlNcaName = bytesToHex(ctrlIdBytes, 0, 16) + ".nca";
+
+                // Build ContentMeta (.cnmt) NCA (ContentType = 1) with full hashes, ContentIds & digest footer
+                byte[] cnmtBuf = new byte[0x20 + 0x10 + (2 * 0x38) + 0x20];
                 writeU64LE(cnmtBuf, 0x00, titleId);
-                writeU32LE(cnmtBuf, 0x08, 0);
+                writeU32LE(cnmtBuf, 0x08, 0); // Version 0
                 cnmtBuf[0x0c] = (byte) 0x80; // Application
-                writeU16LE(cnmtBuf, 0x0e, 0x10);
-                writeU16LE(cnmtBuf, 0x10, 1);
-                writeU64LE(cnmtBuf, 0x20, titleId + 0x800L);
-                int recOff = 0x30;
-                System.arraycopy(progIdBytes, 0, cnmtBuf, recOff + 0x20, 16);
-                writeU32LE(cnmtBuf, recOff + 0x30, progNcaSize & 0xffffffffL);
-                writeU16LE(cnmtBuf, recOff + 0x34, (int) ((progNcaSize >>> 32) & 0xffff));
-                cnmtBuf[recOff + 0x36] = 1; // Program
+                cnmtBuf[0x0d] = 0;
+                writeU16LE(cnmtBuf, 0x0e, 0x10); // ExtendedHeaderSize
+                writeU16LE(cnmtBuf, 0x10, 2); // ContentCount (Program + Control)
+                writeU16LE(cnmtBuf, 0x12, 0); // ContentMetaCount
+
+                long baseTitleId = titleId & 0xfffffffffffff000L;
+                writeU64LE(cnmtBuf, 0x20, baseTitleId + 0x800L); // ApplicationMetaExtendedHeader.PatchId
+
+                // ContentInfo #0: Program
+                int rec0 = 0x30;
+                System.arraycopy(progFullHash, 0, cnmtBuf, rec0 + 0x00, 32);
+                System.arraycopy(progIdBytes, 0, cnmtBuf, rec0 + 0x20, 16);
+                writeU32LE(cnmtBuf, rec0 + 0x30, progNcaSize & 0xffffffffL);
+                writeU16LE(cnmtBuf, rec0 + 0x34, (int) ((progNcaSize >>> 32) & 0xffff));
+                cnmtBuf[rec0 + 0x36] = 1; // Program
+                cnmtBuf[rec0 + 0x37] = 0;
+
+                // ContentInfo #1: Control
+                int rec1 = 0x30 + 0x38;
+                System.arraycopy(ctrlFullHash, 0, cnmtBuf, rec1 + 0x00, 32);
+                System.arraycopy(ctrlIdBytes, 0, cnmtBuf, rec1 + 0x20, 16);
+                writeU32LE(cnmtBuf, rec1 + 0x30, ctrlNcaSize & 0xffffffffL);
+                writeU16LE(cnmtBuf, rec1 + 0x34, (int) ((ctrlNcaSize >>> 32) & 0xffff));
+                cnmtBuf[rec1 + 0x36] = 3; // Control
+                cnmtBuf[rec1 + 0x37] = 0;
+
+                // Trailing 0x20 CNMT digest
+                int digestOff = 0x30 + (2 * 0x38);
+                MessageDigest cnmtDigestMd = MessageDigest.getInstance("SHA-256");
+                cnmtDigestMd.update(cnmtBuf, 0, digestOff);
+                System.arraycopy(cnmtDigestMd.digest(), 0, cnmtBuf, digestOff, 32);
 
                 String cnmtName = String.format(Locale.ROOT, "Application_%016x.cnmt", titleId);
-                byte[] cnmtPfsHdr = buildAlignedPfs0Header(Collections.singletonList(cnmtName), Collections.singletonList((long) cnmtBuf.length));
-                byte[] cnmtPfs = new byte[cnmtPfsHdr.length + cnmtBuf.length];
-                System.arraycopy(cnmtPfsHdr, 0, cnmtPfs, 0, cnmtPfsHdr.length);
-                System.arraycopy(cnmtBuf, 0, cnmtPfs, cnmtPfsHdr.length, cnmtBuf.length);
-
-                byte[] cnmtHashTbl = sha256Single(cnmtPfs); // < 64 KiB -> 1 block
-                int cnmtHashPadLen = (int) alignUp(cnmtHashTbl.length, 0x200);
-                byte[] cnmtHashBlk = Arrays.copyOf(cnmtHashTbl, cnmtHashPadLen);
-                long cnmtSecPad = alignUp(cnmtHashPadLen + cnmtPfs.length, 0x200);
-                long cnmtNcaSize = 0xc00 + cnmtSecPad;
-
-                byte[] cnmtPlainHdr = buildNca3BaseHeader(1, titleId, cnmtNcaSize);
-                writeU32LE(cnmtPlainHdr, 0x240, 0xc00 / 0x200);
-                writeU32LE(cnmtPlainHdr, 0x244, cnmtNcaSize / 0x200);
-                writeU32LE(cnmtPlainHdr, 0x248, 1);
-                writeU16LE(cnmtPlainHdr, 0x400, 2);
-                cnmtPlainHdr[0x402] = 1;
-                cnmtPlainHdr[0x403] = 2;
-                cnmtPlainHdr[0x404] = 1;
-                System.arraycopy(sha256Single(cnmtHashTbl), 0, cnmtPlainHdr, 0x408, 32);
-                writeU32LE(cnmtPlainHdr, 0x428, 0x10000);
-                writeU32LE(cnmtPlainHdr, 0x42c, 2);
-                writeU64LE(cnmtPlainHdr, 0x430, 0);
-                writeU64LE(cnmtPlainHdr, 0x438, cnmtHashTbl.length);
-                writeU64LE(cnmtPlainHdr, 0x440, cnmtHashPadLen);
-                writeU64LE(cnmtPlainHdr, 0x448, cnmtPfs.length);
-
-                byte[] finalCnmtHdr = (headerKey != null && headerKey.length >= 32)
-                    ? encryptNca3Header(cnmtPlainHdr, headerKey)
-                    : cnmtPlainHdr;
-                String cnmtNcaName = bytesToHex(sha256Single(finalCnmtHdr), 0, 16) + ".cnmt.nca";
+                byte[] cnmtNcaBytes = buildSmallPfs0NcaBytes(
+                    1,
+                    titleId,
+                    Collections.singletonList(cnmtName),
+                    Collections.singletonList(cnmtBuf),
+                    headerKey
+                );
+                long cnmtNcaSize = cnmtNcaBytes.length;
+                byte[] cnmtFullHash = sha256Single(cnmtNcaBytes);
+                String cnmtNcaName = bytesToHex(cnmtFullHash, 0, 16) + ".cnmt.nca";
 
                 outCh.position(progStartInNsp + progNcaSize);
-                writeChannel(outCh, finalCnmtHdr, 0, 0xc00);
-                writeChannel(outCh, cnmtHashBlk, 0, cnmtHashBlk.length);
-                writeChannel(outCh, cnmtPfs, 0, cnmtPfs.length);
-                int cnmtTrail = (int) (cnmtSecPad - (cnmtHashPadLen + cnmtPfs.length));
-                if (cnmtTrail > 0) {
-                    writeChannel(outCh, new byte[cnmtTrail], 0, cnmtTrail);
-                }
+                writeChannel(outCh, ctrlNcaBytes, 0, ctrlNcaBytes.length);
+                writeChannel(outCh, cnmtNcaBytes, 0, cnmtNcaBytes.length);
 
                 // Write final NSP PFS0 header at offset 0
                 byte[] nspHdr = buildAlignedPfs0Header(
-                    Arrays.asList(progNcaName, cnmtNcaName),
-                    Arrays.asList(progNcaSize, cnmtNcaSize)
+                    Arrays.asList(progNcaName, ctrlNcaName, cnmtNcaName),
+                    Arrays.asList(progNcaSize, ctrlNcaSize, cnmtNcaSize)
                 );
                 outCh.position(0);
                 writeChannel(outCh, nspHdr, 0, nspHdr.length);

@@ -57,6 +57,7 @@ export interface Sha256BatchJob {
   blockSize: number;
   buffer: ArrayBuffer;
   totalBytes: number;
+  padLastBlock?: boolean;
 }
 
 export type SwitchWorkerJob = SlabDecryptJob | FileStreamDecryptJob | Sha256BatchJob;
@@ -291,7 +292,7 @@ async function handleSha256Batch(job: Sha256BatchJob): Promise<void> {
   for (let b = 0; b < blockCount; b++) {
     const start = b * blockSize;
     const end = Math.min(totalBytes, start + blockSize);
-    if (end - start === blockSize) {
+    if (end - start === blockSize || job.padLastBlock === false) {
       digestPromises[b] = crypto.subtle.digest('SHA-256', src.subarray(start, end));
     } else {
       const padded = new Uint8Array(blockSize);

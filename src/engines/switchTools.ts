@@ -1,7 +1,7 @@
 // Switch NSP (PFS0) / XCI (HFS0) Merger, ExeFS+RomFS Extractor (with BKTR Update support),
 // ExeFS+RomFS -> NSP Packer, and Inspector.
 
-import { Crc32 } from './hasher';
+import { Crc32, Sha256Digest } from './hasher';
 import {
   aes128DecryptBlock,
   decryptNcaCtrRange,
@@ -390,23 +390,6 @@ async function parseProgramNca(
   const rightsId = header.subarray(0x230, 0x240);
   const hasRightsId = rightsId.some((b) => b !== 0);
 
-  let rawCtrKey: Uint8Array | null = null;
-  if (hasRightsId) {
-    const rightsHex = bytesToHex(rightsId);
-    const encTitleKey = ticketMap.get(rightsHex);
-    if (!encTitleKey) {
-      throw new Error(
-        `Missing .tik ticket for title rights ID ${rightsHex}. Make sure the full NSP is provided.`,
-      );
-    }
-    const titleKek = deriveTitleKek(prodKeys, masterKeyIdx);
-    rawCtrKey = aes128DecryptBlock(titleKek, encTitleKey);
-  } else {
-    const kaek = deriveKeyAreaKey(prodKeys, kaekIndex, masterKeyIdx);
-    const encKeyArea2 = header.subarray(0x320, 0x330);
-    rawCtrKey = aes128DecryptBlock(kaek, encKeyArea2);
-  }
-
   let exefsSection: NcaSectionInfo | null = null;
   let romfsSection: NcaSectionInfo | null = null;
   for (let i = 0; i < 4; i++) {
@@ -419,6 +402,26 @@ async function parseProgramNca(
   const needsCrypto =
     (exefsSection && exefsSection.encryptionType !== 1) ||
     (romfsSection && romfsSection.encryptionType !== 1);
+
+  let rawCtrKey: Uint8Array | null = null;
+  if (needsCrypto) {
+    if (hasRightsId) {
+      const rightsHex = bytesToHex(rightsId);
+      const encTitleKey = ticketMap.get(rightsHex);
+      if (!encTitleKey) {
+        throw new Error(
+          `Missing .tik ticket for title rights ID ${rightsHex}. Make sure the full NSP is provided.`,
+        );
+      }
+      const titleKek = deriveTitleKek(prodKeys, masterKeyIdx);
+      rawCtrKey = aes128DecryptBlock(titleKek, encTitleKey);
+    } else {
+      const kaek = deriveKeyAreaKey(prodKeys, kaekIndex, masterKeyIdx);
+      const encKeyArea2 = header.subarray(0x320, 0x330);
+      rawCtrKey = aes128DecryptBlock(kaek, encKeyArea2);
+    }
+  }
+
   const ctrKey = needsCrypto && rawCtrKey ? await importAesCtrKey(rawCtrKey) : null;
 
   return {
@@ -1433,6 +1436,7 @@ async function computeBlobSha256Blocks(
   blockSize: number,
   onSlice?: (done: number, total: number) => void,
   signal?: AbortSignal,
+  padLastBlock = true,
 ): Promise<Uint8Array> {
   if (totalSize === 0) return new Uint8Array(0);
   const fullBlob = new Blob(parts);
@@ -1479,6 +1483,7 @@ async function computeBlobSha256Blocks(
               blockSize,
               buffer: buf,
               totalBytes: buf.byteLength,
+              padLastBlock,
             },
             [buf],
           );
@@ -1513,7 +1518,7 @@ async function computeBlobSha256Blocks(
     for (let b = 0; b < localCount; b++) {
       const start = b * blockSize;
       const end = Math.min(src.length, start + blockSize);
-      if (end - start === blockSize) {
+      if (end - start === blockSize || !padLastBlock) {
         promises[b] = crypto.subtle.digest('SHA-256', src.subarray(start, end));
       } else {
         const padded = new Uint8Array(blockSize);
@@ -1692,7 +1697,9 @@ function buildRomfsMetadata(romfsFiles: Array<{ relPath: string; file: File }>):
   const dirMetaOff = dirHashOff + dirHashTable.length;
   const fileHashOff = dirMetaOff + dirMetaBuf.length;
   const fileMetaOff = fileHashOff + fileHashTable.length;
-  const totalRomfsSize = fileMetaOff + fileMetaBuf.length;
+  const rawRomfsSize = fileMetaOff + fileMetaBuf.length;
+  const totalRomfsSize = alignUp(rawRomfsSize, 0x4000);
+  const tailZeroAlign = totalRomfsSize - rawRomfsSize;
 
   const headerBuf = new Uint8Array(DATA_OFFSET);
   writeU64LE(headerBuf, 0x00, 0x50);
@@ -1707,7 +1714,7 @@ function buildRomfsMetadata(romfsFiles: Array<{ relPath: string; file: File }>):
   writeU64LE(headerBuf, 0x48, DATA_OFFSET);
 
   const tailMetaBuf = new Uint8Array(
-    dirHashTable.length + dirMetaBuf.length + fileHashTable.length + fileMetaBuf.length,
+    dirHashTable.length + dirMetaBuf.length + fileHashTable.length + fileMetaBuf.length + tailZeroAlign,
   );
   let tPos = 0;
   tailMetaBuf.set(dirHashTable, tPos); tPos += dirHashTable.length;
@@ -1725,14 +1732,127 @@ function buildNca3BaseHeader(
 ): Uint8Array {
   const hdr = new Uint8Array(0xc00);
   hdr[0x200] = 0x4e; hdr[0x201] = 0x43; hdr[0x202] = 0x41; hdr[0x203] = 0x33; // NCA3
-  hdr[0x204] = 0; // Download
+  hdr[0x204] = 0; // Download distribution
   hdr[0x205] = contentType;
-  hdr[0x206] = 0;
-  hdr[0x207] = 0;
-  writeU64LE(hdr, 0x210, titleId);
-  writeU64LE(hdr, 0x218, ncaSize);
-  hdr[0x220] = 0;
+  hdr[0x206] = 0; // KeyGenerationOld
+  hdr[0x207] = 0; // KeyAreaEncryptionKeyIndex
+  writeU64LE(hdr, 0x208, ncaSize); // ContentSize
+  writeU64LE(hdr, 0x210, titleId); // ProgramId
+  writeU32LE(hdr, 0x218, 0); // ContentIndex
+  writeU32LE(hdr, 0x21c, 0x000c1100); // SdkAddonVersion
+  hdr[0x220] = 0; // KeyGeneration
   return hdr;
+}
+
+async function populateNca3SectionHashes(plainHeader: Uint8Array): Promise<void> {
+  for (let i = 0; i < 4; i++) {
+    const tblOff = 0x240 + i * 16;
+    const startSec = readU32LE(plainHeader, tblOff);
+    const endSec = readU32LE(plainHeader, tblOff + 4);
+    const enabled = readU32LE(plainHeader, tblOff + 8);
+    if (enabled !== 0 || startSec !== 0 || endSec !== 0) {
+      const fsHdr = plainHeader.subarray(0x400 + i * 0x200, 0x400 + (i + 1) * 0x200);
+      plainHeader.set(await sha256Bytes(fsHdr), 0x280 + i * 0x20);
+    }
+  }
+}
+
+async function sha256Blob(blob: Blob, signal?: AbortSignal): Promise<Uint8Array> {
+  const hasher = new Sha256Digest();
+  const CHUNK = 4 * 1024 * 1024;
+  for (let pos = 0; pos < blob.size; pos += CHUNK) {
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    const buf = new Uint8Array(await blob.slice(pos, Math.min(blob.size, pos + CHUNK)).arrayBuffer());
+    hasher.update(buf);
+  }
+  return hasher.digest();
+}
+
+function buildSynthesizedNacp(title: string, titleId: bigint): Uint8Array {
+  const nacp = new Uint8Array(0x4000);
+  const enc = new TextEncoder();
+  const safeTitle = title.trim() || 'Switch Title';
+  const titleBytes = enc.encode(safeTitle).subarray(0, 0x1ff);
+  const pubBytes = enc.encode('FinalROM');
+  for (let lang = 0; lang < 16; lang++) {
+    const base = lang * 0x300;
+    nacp.set(titleBytes, base);
+    nacp.set(pubBytes, base + 0x200);
+  }
+  nacp[0x3025] = 0; // StartupUserAccount = None
+  writeU32LE(nacp, 0x302c, 0x0000ffff); // SupportedLanguageFlag (all 16)
+  nacp[0x3034] = 0; // Screenshot = Allow
+  nacp[0x3035] = 2; // VideoCapture = Enable
+  writeU64LE(nacp, 0x3038, titleId); // PresenceGroupId
+  nacp.fill(0xff, 0x3040, 0x3060); // RatingAge = -1 (unrated)
+  nacp.set(enc.encode('1.0.0'), 0x3060); // DisplayVersion
+  const baseTitleId = titleId & 0xfffffffffffff000n;
+  writeU64LE(nacp, 0x3070, baseTitleId + 0x1000n); // AddOnContentBaseId
+  writeU64LE(nacp, 0x3078, titleId); // SaveDataOwnerId
+  writeU64LE(nacp, 0x3080, 0x400000); // UserAccountSaveDataSize (4 MiB)
+  writeU64LE(nacp, 0x3088, 0x400000); // UserAccountSaveDataJournalSize (4 MiB)
+  writeU64LE(nacp, 0x30b0, titleId); // LocalCommunicationId[0]
+  nacp[0x30f0] = 2; // LogoType = Nintendo
+  nacp[0x30f1] = 0; // LogoHandling = Auto
+  return nacp;
+}
+
+async function buildSmallPfs0NcaBlob(
+  contentType: number,
+  titleId: bigint,
+  entries: Array<{ name: string; data: Uint8Array }>,
+  headerKey?: Uint8Array,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const pfsHdr = buildAlignedPfs0Header(entries.map((e) => ({ name: e.name, size: e.data.length })));
+  const pfsParts: BlobPart[] = [
+    pfsHdr.buffer as ArrayBuffer,
+    ...entries.map((e) => {
+      if (e.data.byteOffset === 0 && e.data.byteLength === e.data.buffer.byteLength) {
+        return e.data.buffer as ArrayBuffer;
+      }
+      return e.data.slice().buffer as ArrayBuffer;
+    }),
+  ];
+  const pfsSize = pfsHdr.length + entries.reduce((s, e) => s + e.data.length, 0);
+  const hashTbl = await computeBlobSha256Blocks(pfsParts, pfsSize, 0x10000, undefined, signal, false);
+  const hashPadLen = alignUp(hashTbl.length, 0x200);
+  const hashBlk = new Uint8Array(hashPadLen);
+  hashBlk.set(hashTbl);
+
+  const secPad = alignUp(hashPadLen + pfsSize, 0x200);
+  const ncaSize = 0xc00 + secPad;
+  const plainHdr = buildNca3BaseHeader(contentType, titleId, ncaSize);
+  writeU32LE(plainHdr, 0x240, 0xc00 / 0x200);
+  writeU32LE(plainHdr, 0x244, ncaSize / 0x200);
+  writeU32LE(plainHdr, 0x248, 1);
+
+  const fsHdr = plainHdr.subarray(0x400, 0x600);
+  writeU16LE(fsHdr, 0x00, 2);
+  fsHdr[0x02] = 1; // PFS0
+  fsHdr[0x03] = 2; // HierarchicalSha256
+  fsHdr[0x04] = 1; // None
+  fsHdr.set(await sha256Bytes(hashTbl), 0x08);
+  writeU32LE(fsHdr, 0x28, 0x10000);
+  writeU32LE(fsHdr, 0x2c, 2);
+  writeU64LE(fsHdr, 0x30, 0);
+  writeU64LE(fsHdr, 0x38, hashTbl.length);
+  writeU64LE(fsHdr, 0x40, hashPadLen);
+  writeU64LE(fsHdr, 0x48, pfsSize);
+  await populateNca3SectionHashes(plainHdr);
+
+  const finalHdr =
+    headerKey && headerKey.length >= 32
+      ? encryptNca3Header(plainHdr, headerKey)
+      : plainHdr;
+  const trailLen = secPad - (hashPadLen + pfsSize);
+  const ncaParts: BlobPart[] = [
+    finalHdr.buffer as ArrayBuffer,
+    hashBlk.buffer as ArrayBuffer,
+    ...pfsParts,
+  ];
+  if (trailLen > 0) ncaParts.push(new Uint8Array(trailLen).buffer);
+  return new Blob(ncaParts);
 }
 
 export async function packFolderToNsp(
@@ -1747,6 +1867,7 @@ export async function packFolderToNsp(
   const ignoredNames = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
   const exefsFiles: Array<{ name: string; file: File }> = [];
   const romfsFiles: Array<{ relPath: string; file: File }> = [];
+  const controlFiles: Array<{ name: string; file: File }> = [];
   const rawMembers: Array<{ name: string; file: File; size: number }> = [];
   const seenRaw = new Set<string>();
 
@@ -1759,11 +1880,15 @@ export async function packFolderToNsp(
     const parts = rel.split('/').filter(Boolean);
     const exIdx = parts.findIndex((p) => p.toLowerCase() === 'exefs');
     const rmIdx = parts.findIndex((p) => p.toLowerCase() === 'romfs');
+    const ctIdx = parts.findIndex((p) => p.toLowerCase() === 'control');
 
     if (exIdx !== -1 && exIdx + 1 < parts.length) {
       exefsFiles.push({ name: parts.slice(exIdx + 1).join('/'), file: f });
     } else if (rmIdx !== -1 && rmIdx + 1 < parts.length) {
       romfsFiles.push({ relPath: parts.slice(rmIdx + 1).join('/'), file: f });
+    } else if ((ctIdx !== -1 && ctIdx + 1 < parts.length) || baseName.toLowerCase() === 'control.nacp') {
+      const cname = ctIdx !== -1 && ctIdx + 1 < parts.length ? parts.slice(ctIdx + 1).join('/') : baseName;
+      controlFiles.push({ name: cname, file: f });
     }
     if (!seenRaw.has(baseName)) {
       seenRaw.add(baseName);
@@ -1828,7 +1953,7 @@ export async function packFolderToNsp(
       ...exefsFiles.map((e) => e.file),
     ];
     const exefsPfs0Size = exefsPfs0Hdr.length + exefsFiles.reduce((s, e) => s + e.file.size, 0);
-    const hashTable = await computeBlobSha256Blocks(exefsPfs0Parts, exefsPfs0Size, 0x10000, undefined, signal);
+    const hashTable = await computeBlobSha256Blocks(exefsPfs0Parts, exefsPfs0Size, 0x10000, undefined, signal, false);
     const hashPad = alignUp(hashTable.length, 0x200);
     const hashBlock = new Uint8Array(hashPad);
     hashBlock.set(hashTable);
@@ -1887,6 +2012,7 @@ export async function packFolderToNsp(
       IVFC_BLOCK,
       (done, tot) => onProgress?.('Hashing RomFS...', 0.28 + (done / Math.max(1, tot)) * 0.58),
       signal,
+      true,
     );
 
     const padLevel = (raw: Uint8Array): Uint8Array => {
@@ -1966,8 +2092,9 @@ export async function packFolderToNsp(
     cursor = secEnd;
   }
 
-  onProgress?.('Assembling Program NCA & CNMT...', 0.92);
-  writeU64LE(plainHeader, 0x218, cursor);
+  onProgress?.('Assembling Program, Control & CNMT NCAs...', 0.90);
+  writeU64LE(plainHeader, 0x208, cursor); // ContentSize
+  await populateNca3SectionHashes(plainHeader);
 
   const prodKeys = prodKeysText ? parseProdKeysMap(prodKeysText) : null;
   const headerKey = prodKeys?.get('header_key');
@@ -1977,77 +2104,85 @@ export async function packFolderToNsp(
       : plainHeader;
 
   const progNcaBlob = new Blob([finalProgHeader.buffer as ArrayBuffer, ...sectionParts]);
-  // Quick deterministic ID for Program NCA filename
-  const progIdBytes = await sha256Bytes(finalProgHeader);
-  const progNcaId = bytesToHex(progIdBytes.subarray(0, 16));
-  const progNcaName = `${progNcaId}.nca`;
+  const progFullHash = await sha256Blob(progNcaBlob, signal);
+  const progIdBytes = progFullHash.subarray(0, 16);
+  const progNcaName = `${bytesToHex(progIdBytes)}.nca`;
 
-  // Build minimal ContentMeta (.cnmt) NCA so installers/emulators recognize the NSP
-  const cnmtBuf = new Uint8Array(0x20 + 0x10 + 0x38);
+  // Build Control NCA (ContentType = 2) with control.nacp (and optional icons)
+  const ctrlEntries: Array<{ name: string; data: Uint8Array }> = [];
+  let hasNacp = false;
+  controlFiles.sort((a, b) => a.name.localeCompare(b.name));
+  for (const cf of controlFiles) {
+    if (cf.file.size <= 0 || cf.file.size > 4 * 1024 * 1024) continue;
+    let bytes = new Uint8Array(await cf.file.arrayBuffer());
+    let cname = cf.name;
+    if (cname.toLowerCase() === 'control.nacp') {
+      hasNacp = true;
+      cname = 'control.nacp';
+      if (bytes.length !== 0x4000) {
+        const padded = new Uint8Array(0x4000);
+        padded.set(bytes.subarray(0, 0x4000));
+        bytes = padded;
+      }
+    }
+    ctrlEntries.push({ name: cname, data: bytes });
+  }
+  if (!hasNacp) {
+    ctrlEntries.unshift({ name: 'control.nacp', data: buildSynthesizedNacp(rawStem, titleId) });
+  }
+  const ctrlNcaBlob = await buildSmallPfs0NcaBlob(2, titleId, ctrlEntries, headerKey, signal);
+  const ctrlFullHash = await sha256Blob(ctrlNcaBlob, signal);
+  const ctrlIdBytes = ctrlFullHash.subarray(0, 16);
+  const ctrlNcaName = `${bytesToHex(ctrlIdBytes)}.nca`;
+
+  // Build ContentMeta (.cnmt) NCA (ContentType = 1) with full hashes, ContentIds & digest footer
+  const cnmtBuf = new Uint8Array(0x20 + 0x10 + 2 * 0x38 + 0x20);
   writeU64LE(cnmtBuf, 0x00, titleId);
   writeU32LE(cnmtBuf, 0x08, 0); // Version 0
   cnmtBuf[0x0c] = 0x80; // Application
   writeU16LE(cnmtBuf, 0x0e, 0x10); // Extended header size
-  writeU16LE(cnmtBuf, 0x10, 1); // 1 content entry (Program NCA)
-  writeU64LE(cnmtBuf, 0x20, titleId + 0x800n); // PatchId
-  const recOff = 0x30;
-  cnmtBuf.set(progIdBytes.subarray(0, 16), recOff + 0x20); // ContentId
-  writeU32LE(cnmtBuf, recOff + 0x30, progNcaBlob.size & 0xffffffff);
-  writeU16LE(cnmtBuf, recOff + 0x34, Math.floor(progNcaBlob.size / 0x100000000));
-  cnmtBuf[recOff + 0x36] = 1; // ContentType: Program
+  writeU16LE(cnmtBuf, 0x10, 2); // 2 content entries (Program + Control)
+  writeU16LE(cnmtBuf, 0x12, 0); // ContentMetaCount
+
+  const baseTitleId = titleId & 0xfffffffffffff000n;
+  writeU64LE(cnmtBuf, 0x20, baseTitleId + 0x800n); // PatchId
+
+  const rec0 = 0x30;
+  cnmtBuf.set(progFullHash, rec0 + 0x00);
+  cnmtBuf.set(progIdBytes, rec0 + 0x20);
+  writeU32LE(cnmtBuf, rec0 + 0x30, progNcaBlob.size & 0xffffffff);
+  writeU16LE(cnmtBuf, rec0 + 0x34, Math.floor(progNcaBlob.size / 0x100000000));
+  cnmtBuf[rec0 + 0x36] = 1; // ContentType: Program
+
+  const rec1 = 0x30 + 0x38;
+  cnmtBuf.set(ctrlFullHash, rec1 + 0x00);
+  cnmtBuf.set(ctrlIdBytes, rec1 + 0x20);
+  writeU32LE(cnmtBuf, rec1 + 0x30, ctrlNcaBlob.size & 0xffffffff);
+  writeU16LE(cnmtBuf, rec1 + 0x34, Math.floor(ctrlNcaBlob.size / 0x100000000));
+  cnmtBuf[rec1 + 0x36] = 3; // ContentType: Control
+
+  const digestOff = 0x30 + 2 * 0x38;
+  cnmtBuf.set(await sha256Bytes(cnmtBuf.subarray(0, digestOff)), digestOff);
 
   const cnmtName = `Application_${titleId.toString(16).padStart(16, '0')}.cnmt`;
-  const cnmtPfsHdr = buildAlignedPfs0Header([{ name: cnmtName, size: cnmtBuf.length }]);
-  const cnmtPfsSize = cnmtPfsHdr.length + cnmtBuf.length;
-  const cnmtHashTbl = await computeBlobSha256Blocks(
-    [cnmtPfsHdr.buffer as ArrayBuffer, cnmtBuf.buffer as ArrayBuffer],
-    cnmtPfsSize,
-    0x10000,
+  const cnmtNcaBlob = await buildSmallPfs0NcaBlob(
+    1,
+    titleId,
+    [{ name: cnmtName, data: cnmtBuf }],
+    headerKey,
+    signal,
   );
-  const cnmtHashPadLen = alignUp(cnmtHashTbl.length, 0x200);
-  const cnmtHashBlk = new Uint8Array(cnmtHashPadLen);
-  cnmtHashBlk.set(cnmtHashTbl);
-  const cnmtSecPad = alignUp(cnmtHashPadLen + cnmtPfsSize, 0x200);
-  const cnmtNcaSize = 0xc00 + cnmtSecPad;
-  const cnmtPlainHdr = buildNca3BaseHeader(1, titleId, cnmtNcaSize); // 1 = Meta
-  writeU32LE(cnmtPlainHdr, 0x240, 0xc00 / 0x200);
-  writeU32LE(cnmtPlainHdr, 0x244, cnmtNcaSize / 0x200);
-  writeU32LE(cnmtPlainHdr, 0x248, 1);
-  const cnmtFs = cnmtPlainHdr.subarray(0x400, 0x600);
-  writeU16LE(cnmtFs, 0x00, 2);
-  cnmtFs[0x02] = 1;
-  cnmtFs[0x03] = 2;
-  cnmtFs[0x04] = 1;
-  cnmtFs.set(await sha256Bytes(cnmtHashTbl), 0x08);
-  writeU32LE(cnmtFs, 0x28, 0x10000);
-  writeU32LE(cnmtFs, 0x2c, 2);
-  writeU64LE(cnmtFs, 0x30, 0);
-  writeU64LE(cnmtFs, 0x38, cnmtHashTbl.length);
-  writeU64LE(cnmtFs, 0x40, cnmtHashPadLen);
-  writeU64LE(cnmtFs, 0x48, cnmtPfsSize);
-
-  const finalCnmtHdr =
-    headerKey && headerKey.length >= 32
-      ? encryptNca3Header(cnmtPlainHdr, headerKey)
-      : cnmtPlainHdr;
-  const cnmtTrailLen = cnmtSecPad - (cnmtHashPadLen + cnmtPfsSize);
-  const cnmtNcaParts: BlobPart[] = [
-    finalCnmtHdr.buffer as ArrayBuffer,
-    cnmtHashBlk.buffer as ArrayBuffer,
-    cnmtPfsHdr.buffer as ArrayBuffer,
-    cnmtBuf.buffer as ArrayBuffer,
-  ];
-  if (cnmtTrailLen > 0) cnmtNcaParts.push(new Uint8Array(cnmtTrailLen).buffer);
-  const cnmtNcaBlob = new Blob(cnmtNcaParts);
-  const cnmtNcaName = `${bytesToHex((await sha256Bytes(finalCnmtHdr)).subarray(0, 16))}.cnmt.nca`;
+  const cnmtFullHash = await sha256Blob(cnmtNcaBlob, signal);
+  const cnmtNcaName = `${bytesToHex(cnmtFullHash.subarray(0, 16))}.cnmt.nca`;
 
   const nspHeader = buildAlignedPfs0Header([
     { name: progNcaName, size: progNcaBlob.size },
+    { name: ctrlNcaName, size: ctrlNcaBlob.size },
     { name: cnmtNcaName, size: cnmtNcaBlob.size },
   ]);
 
   const outputBlob = new Blob(
-    [nspHeader.buffer as ArrayBuffer, progNcaBlob, cnmtNcaBlob],
+    [nspHeader.buffer as ArrayBuffer, progNcaBlob, ctrlNcaBlob, cnmtNcaBlob],
     { type: 'application/octet-stream' },
   );
 

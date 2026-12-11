@@ -17,7 +17,9 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -471,6 +473,59 @@ public final class FinalRomNativeOutput implements AutoCloseable {
 
     public String getDisplayPath() {
         return displayPath;
+    }
+
+    public byte[] sha256Range(long startOffset, long length) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] buf = new byte[4 * 1024 * 1024];
+        if (raf != null) {
+            long pos = startOffset;
+            long rem = length;
+            while (rem > 0) {
+                int take = (int) Math.min(buf.length, rem);
+                ByteBuffer bb = ByteBuffer.wrap(buf, 0, take);
+                int got = 0;
+                while (bb.hasRemaining()) {
+                    int n = channel.read(bb, pos + got);
+                    if (n <= 0) break;
+                    got += n;
+                }
+                if (got <= 0) {
+                    throw new IOException("Unexpected EOF hashing output NCA at offset " + pos);
+                }
+                md.update(buf, 0, got);
+                pos += got;
+                rem -= got;
+            }
+            return md.digest();
+        }
+        channel.force(false);
+        if (mediaUri != null) {
+            try (ParcelFileDescriptor rPfd = ctx.getContentResolver().openFileDescriptor(mediaUri, "r");
+                 java.io.FileInputStream fis = new java.io.FileInputStream(rPfd.getFileDescriptor());
+                 FileChannel inCh = fis.getChannel()) {
+                long pos = startOffset;
+                long rem = length;
+                while (rem > 0) {
+                    int take = (int) Math.min(buf.length, rem);
+                    ByteBuffer bb = ByteBuffer.wrap(buf, 0, take);
+                    int got = 0;
+                    while (bb.hasRemaining()) {
+                        int n = inCh.read(bb, pos + got);
+                        if (n <= 0) break;
+                        got += n;
+                    }
+                    if (got <= 0) {
+                        throw new IOException("Unexpected EOF hashing MediaStore NCA at offset " + pos);
+                    }
+                    md.update(buf, 0, got);
+                    pos += got;
+                    rem -= got;
+                }
+                return md.digest();
+            }
+        }
+        throw new IOException("No readable backing handle available to compute NCA SHA-256.");
     }
 
     public String commit() throws IOException {
