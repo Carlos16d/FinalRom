@@ -26,6 +26,10 @@ import {
   ThemeFlavor,
 } from '../theme/theme';
 
+declare const __APP_VERSION__: string | undefined;
+
+const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.0';
+
 const THEME_CARDS: Array<{
   id: ThemeFlavor;
   labelKey: 'themeBlack' | 'themeWhite' | 'themeColorful';
@@ -404,7 +408,7 @@ export const SettingsView: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             <div className="flex flex-col items-center gap-1 pt-4 text-center">
               <div className="text-base font-bold">Yasome</div>
               <div className="text-xs" style={{ color: 'var(--md-on-surface-variant)' }}>
-                {t('versionLabel', { version: '1.0.0' })}
+                {t('versionLabel', { version: APP_VERSION })}
               </div>
               <a
                 href="https://github.com/Yasome/FinalRom"

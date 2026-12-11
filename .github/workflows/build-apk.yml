@@ -7,6 +7,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Versão manual opcional (ex: 2.5). Deixe vazio para incrementar automaticamente."
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -37,6 +42,12 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Resolve app version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: node scripts/resolve-ci-version.mjs
+
       - name: Install dependencies
         run: npm install --no-audit --no-fund
 
@@ -52,23 +63,24 @@ jobs:
           cd android
           ./gradlew assembleRelease --no-daemon --init-script gradle/maven-mirror.init.gradle
 
-      - name: Package FinalROM-android.apk
+      - name: Package FinalROM-v${{ env.APP_VERSION }}.apk
         run: |
-          cp android/app/build/outputs/apk/release/app-release.apk FinalROM-android.apk
+          cp android/app/build/outputs/apk/release/app-release.apk "FinalROM-v${APP_VERSION}.apk"
 
       - name: Publish direct APK to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          APK_FILE="FinalROM-v${APP_VERSION}.apk"
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            gh release create "${GITHUB_REF_NAME}" FinalROM-android.apk \
-              --title "${GITHUB_REF_NAME}" \
-              --notes "Final ROM Android APK (${GITHUB_SHA::7})" || \
-            gh release upload "${GITHUB_REF_NAME}" FinalROM-android.apk --clobber
+            gh release create "${GITHUB_REF_NAME}" "${APK_FILE}" \
+              --title "Final ROM v${APP_VERSION}" \
+              --notes "Version: v${APP_VERSION} (code ${APP_VERSION_CODE}) · Build #${GITHUB_RUN_NUMBER} (${GITHUB_SHA::7})" || \
+            gh release upload "${GITHUB_REF_NAME}" "${APK_FILE}" --clobber
           else
             gh release delete latest --cleanup-tag --yes || true
-            gh release create latest FinalROM-android.apk \
+            gh release create latest "${APK_FILE}" \
               --target "${GITHUB_SHA}" \
-              --title "Final ROM Android APK (Latest)" \
-              --notes "Build #${GITHUB_RUN_NUMBER} (${GITHUB_SHA::7})"
+              --title "Final ROM v${APP_VERSION} (Android APK)" \
+              --notes "Version: v${APP_VERSION} (code ${APP_VERSION_CODE}) · Build #${GITHUB_RUN_NUMBER} (${GITHUB_SHA::7})"
           fi
