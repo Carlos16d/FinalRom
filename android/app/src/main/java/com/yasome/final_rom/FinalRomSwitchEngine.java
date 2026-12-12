@@ -57,11 +57,12 @@ import javax.crypto.spec.SecretKeySpec;
 public final class FinalRomSwitchEngine {
 
     private static final int IO_BUF_BYTES = 4 * 1024 * 1024;
-    private static final int SLAB_BUF_BYTES = 4 * 1024 * 1024;
+    private static final int SLAB_BUF_BYTES = 2 * 1024 * 1024;
     private static final int IVFC_BLOCK = 0x4000;
     private static final int SLAB_SMALL_FILE_MAX = 2 * 1024 * 1024;
     private static final int SLAB_MAX_GAP = 64 * 1024;
-    private static final long FILE_WORK_EQUIV_BYTES = 384L * 1024L;
+    private static final int SLAB_MAX_FILES = 32;
+    private static final long FILE_WORK_EQUIV_BYTES = 2L * 1024L * 1024L;
 
     private static final ThreadLocal<Cipher> NCA_CTR_CIPHER = new ThreadLocal<>();
     private static final ThreadLocal<byte[]> TL_ENC_BUF = new ThreadLocal<byte[]>() {
@@ -2011,8 +2012,8 @@ public final class FinalRomSwitchEngine {
             for (PlannedFile pf : planned) relPaths.add(pf.relPath);
             List<File> resolvedOutFiles = FinalRomNativeOutput.resolveSafeChildFilesFast(outDir, relPaths);
 
-            // 4 workers balance FUSE open/close pipelining and sequential UFS reads without MediaProvider lock contention
-            int threads = Math.min(4, Math.max(3, Runtime.getRuntime().availableProcessors() / 2));
+            // Match the 8-worker concurrency used across the other engines to keep FUSE metadata and UFS I/O saturated
+            int threads = Math.min(8, Math.max(4, Runtime.getRuntime().availableProcessors()));
             ExecutorService pool = Executors.newFixedThreadPool(threads);
             AtomicLong doneWork = new AtomicLong(0);
             AtomicLong lastUiMs = new AtomicLong(0);
@@ -2190,7 +2191,7 @@ public final class FinalRomSwitchEngine {
                         }
                     }));
                 }
-                // Largest files start first across workers so all 4 workers finish together
+                // Largest files start first inside the interleaved window so workers finish together cleanly
                 Collections.sort(largeTasks, (a, b) -> Long.compare(b.estWork, a.estWork));
 
                 List<WorkTask> slabTasks = new ArrayList<>();
@@ -2206,7 +2207,7 @@ public final class FinalRomSwitchEngine {
                     long batchPayload = headSeg.length;
                     sIdx++;
 
-                    while (sIdx < sCount) {
+                    while (sIdx < sCount && slices.size() < SLAB_MAX_FILES) {
                         int nfi = smallSingleIndices.get(sIdx);
                         SegmentSpec ns = planned.get(nfi).segments.get(0);
                         if (!ns.uri.equals(headSeg.uri)
@@ -2292,12 +2293,11 @@ public final class FinalRomSwitchEngine {
                     }));
                 }
 
-                List<WorkTask> orderedTasks = new ArrayList<>(largeTasks.size() + slabTasks.size() + 8);
-                orderedTasks.addAll(largeTasks);
-                orderedTasks.addAll(slabTasks);
+                List<WorkTask> smallTasks = new ArrayList<>(slabTasks.size() + 8);
+                smallTasks.addAll(slabTasks);
 
                 if (!zeroIndices.isEmpty()) {
-                    final int batch = 32;
+                    final int batch = 16;
                     for (int z = 0; z < zeroIndices.size(); z += batch) {
                         final int zEnd = Math.min(zeroIndices.size(), z + batch);
                         final List<File> sub = new ArrayList<>(zEnd - z);
@@ -2305,7 +2305,7 @@ public final class FinalRomSwitchEngine {
                             sub.add(resolvedOutFiles.get(zeroIndices.get(k)));
                         }
                         final long zWork = (long) sub.size() * FILE_WORK_EQUIV_BYTES;
-                        orderedTasks.add(new WorkTask(zWork, () -> {
+                        smallTasks.add(new WorkTask(zWork, () -> {
                             try {
                                 for (File zf : sub) {
                                     if (cancelled.get()) throw new RuntimeException("Cancelled");
@@ -2325,6 +2325,26 @@ public final class FinalRomSwitchEngine {
                                 throw new RuntimeException(e);
                             }
                         }));
+                    }
+                }
+
+                // Interleave large throughput tasks with small-file FUSE slabs across the first 75% of the run
+                // so UFS/AES bandwidth and MediaProvider metadata execute concurrently with steady progress.
+                List<WorkTask> orderedTasks = new ArrayList<>(largeTasks.size() + smallTasks.size());
+                int lIdx = 0;
+                int sTaskIdx = 0;
+                int lCount = largeTasks.size();
+                int sTaskCount = smallTasks.size();
+                int targetSmallSpan = Math.max(1, (int) (sTaskCount * 0.75));
+                int smallPerLarge = lCount > 0 ? Math.max(1, targetSmallSpan / lCount) : sTaskCount;
+                int largeBurst = (lCount > targetSmallSpan && targetSmallSpan > 0) ? Math.max(1, lCount / targetSmallSpan) : 1;
+                while (lIdx < lCount || sTaskIdx < sTaskCount) {
+                    for (int k = 0; k < largeBurst && lIdx < lCount; k++) {
+                        orderedTasks.add(largeTasks.get(lIdx++));
+                    }
+                    int smallEnd = (lIdx >= lCount) ? sTaskCount : Math.min(sTaskCount, sTaskIdx + smallPerLarge);
+                    while (sTaskIdx < smallEnd) {
+                        orderedTasks.add(smallTasks.get(sTaskIdx++));
                     }
                 }
 
