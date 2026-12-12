@@ -60,9 +60,7 @@ public final class FinalRomSwitchEngine {
     private static final int SLAB_BUF_BYTES = 4 * 1024 * 1024;
     private static final int IVFC_BLOCK = 0x4000;
     private static final int SLAB_SMALL_FILE_MAX = 2 * 1024 * 1024;
-    private static final int SLAB_MAX_GAP = 512 * 1024;
-    private static final long PARALLEL_LARGE_MIN_BYTES = 24L * 1024 * 1024;
-    private static final long PARALLEL_CHUNK_BYTES = 16L * 1024 * 1024;
+    private static final int SLAB_MAX_GAP = 64 * 1024;
     private static final long FILE_WORK_EQUIV_BYTES = 384L * 1024L;
 
     private static final ThreadLocal<Cipher> NCA_CTR_CIPHER = new ThreadLocal<>();
@@ -267,22 +265,6 @@ public final class FinalRomSwitchEngine {
             } catch (ErrnoException e) {
                 if (e.errno == OsConstants.EINTR) continue;
                 throw new IOException("Os.write failed: " + e.getMessage(), e);
-            }
-        }
-    }
-
-    private static void pwriteAllOs(FileDescriptor fd, byte[] buf, int off, int len, long fileOff) throws IOException {
-        int written = 0;
-        while (written < len) {
-            try {
-                int n = Os.pwrite(fd, buf, off + written, len - written, fileOff + written);
-                if (n <= 0) {
-                    throw new IOException("Short pwrite");
-                }
-                written += n;
-            } catch (ErrnoException e) {
-                if (e.errno == OsConstants.EINTR) continue;
-                throw new IOException("Os.pwrite failed at " + (fileOff + written) + ": " + e.getMessage(), e);
             }
         }
     }
@@ -2029,8 +2011,8 @@ public final class FinalRomSwitchEngine {
             for (PlannedFile pf : planned) relPaths.add(pf.relPath);
             List<File> resolvedOutFiles = FinalRomNativeOutput.resolveSafeChildFilesFast(outDir, relPaths);
 
-            // 6 workers pipeline FUSE open/close metadata IPCs & hardware AES-CTR without disk thrash
-            int threads = Math.min(6, Math.max(4, Runtime.getRuntime().availableProcessors()));
+            // 4 workers balance FUSE open/close pipelining and sequential UFS reads without MediaProvider lock contention
+            int threads = Math.min(4, Math.max(3, Runtime.getRuntime().availableProcessors() / 2));
             ExecutorService pool = Executors.newFixedThreadPool(threads);
             AtomicLong doneWork = new AtomicLong(0);
             AtomicLong lastUiMs = new AtomicLong(0);
@@ -2056,21 +2038,6 @@ public final class FinalRomSwitchEngine {
                 final long estWork;
                 final Runnable body;
                 WorkTask(long estWork, Runnable body) { this.estWork = estWork; this.body = body; }
-            }
-            final class SharedOutTarget implements Closeable {
-                final FileDescriptor fd;
-                final AtomicInteger remainingChunks;
-                final AtomicBoolean closed = new AtomicBoolean(false);
-                SharedOutTarget(FileDescriptor fd, int chunkCount) {
-                    this.fd = fd;
-                    this.remainingChunks = new AtomicInteger(chunkCount);
-                }
-                @Override
-                public void close() {
-                    if (closed.compareAndSet(false, true)) {
-                        try { Os.close(fd); } catch (Exception ignored) {}
-                    }
-                }
             }
 
             final ThreadLocal<Map<Uri, ChannelHandle>> tlChannels = new ThreadLocal<Map<Uri, ChannelHandle>>() {
@@ -2118,93 +2085,10 @@ public final class FinalRomSwitchEngine {
                     return Long.compare(sa.relInNca, sb.relInNca);
                 });
 
-                List<WorkTask> largeTasks = new ArrayList<>(largeOrMultiIndices.size() + 8);
+                List<WorkTask> largeTasks = new ArrayList<>(largeOrMultiIndices.size());
                 for (int i : largeOrMultiIndices) {
                     final PlannedFile fpf = planned.get(i);
                     final File fOutFile = resolvedOutFiles.get(i);
-                    if (fpf.segments.size() == 1 && fpf.size >= PARALLEL_LARGE_MIN_BYTES) {
-                        final SegmentSpec seg = fpf.segments.get(0);
-                        final int chunkCount = (int) ((seg.length + PARALLEL_CHUNK_BYTES - 1L) / PARALLEL_CHUNK_BYTES);
-                        FileDescriptor sharedFd = Os.open(
-                            fOutFile.getPath(),
-                            OsConstants.O_WRONLY | OsConstants.O_CREAT | OsConstants.O_TRUNC,
-                            0666
-                        );
-                        try { Os.ftruncate(sharedFd, fpf.size); } catch (Throwable ignored) {}
-                        final SharedOutTarget target = new SharedOutTarget(sharedFd, chunkCount);
-                        allOpenedResources.add(target);
-
-                        for (int cIdx = 0; cIdx < chunkCount; cIdx++) {
-                            final long chunkOff = cIdx * PARALLEL_CHUNK_BYTES;
-                            final long chunkLen = Math.min(PARALLEL_CHUNK_BYTES, seg.length - chunkOff);
-                            largeTasks.add(new WorkTask(chunkLen, () -> {
-                                if (cancelled.get()) throw new RuntimeException("Cancelled");
-                                Map<Uri, ChannelHandle> chMap = tlChannels.get();
-                                byte[] encBuf = TL_ENC_BUF.get();
-                                byte[] decBuf = TL_DEC_BUF.get();
-                                try {
-                                    ChannelHandle inHandle = chMap.get(seg.uri);
-                                    if (inHandle == null) {
-                                        File df = directInputFiles.get(seg.uri);
-                                        FileDescriptor fd;
-                                        FileChannel ch;
-                                        if (df != null) {
-                                            FileInputStream fis = new FileInputStream(df);
-                                            allOpenedResources.add(fis);
-                                            fd = fis.getFD();
-                                            ch = fis.getChannel();
-                                        } else {
-                                            ParcelFileDescriptor pfd = resolver.openFileDescriptor(seg.uri, "r");
-                                            if (pfd == null) throw new IOException("Null PFD for " + seg.uri);
-                                            allOpenedResources.add(pfd);
-                                            FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
-                                            allOpenedResources.add(fis);
-                                            fd = pfd.getFileDescriptor();
-                                            ch = fis.getChannel();
-                                        }
-                                        inHandle = new ChannelHandle(fd, ch, ch.size());
-                                        chMap.put(seg.uri, inHandle);
-                                    }
-
-                                    long innerPos = 0;
-                                    while (innerPos < chunkLen) {
-                                        if (cancelled.get()) throw new RuntimeException("Cancelled");
-                                        int take = (int) Math.min(SLAB_BUF_BYTES, chunkLen - innerPos);
-                                        int padFront = decryptNcaCtrIntoBuffer(
-                                            inHandle.fd, inHandle.ch, inHandle.size, seg.ncaStart, seg.keySpec, seg.upperNonce8,
-                                            seg.relInNca + chunkOff + innerPos, take, seg.generation, encBuf, decBuf
-                                        );
-                                        pwriteAllOs(target.fd, decBuf, padFront, take, chunkOff + innerPos);
-                                        innerPos += take;
-                                        long w = doneWork.addAndGet(take);
-                                        long now = System.currentTimeMillis();
-                                        long prevMs = lastUiMs.get();
-                                        if (now - prevMs >= 75 && lastUiMs.compareAndSet(prevMs, now)) {
-                                            double frac = 0.15 + 0.84 * Math.min(1.0, (double) w / totalWork);
-                                            cb.onProgress(frac, "Extraindo: " + Math.round(100.0 * w / totalWork) + "% · " + doneCount.get() + " / " + totalFiles);
-                                        }
-                                    }
-                                    if (target.remainingChunks.decrementAndGet() == 0) {
-                                        target.close();
-                                        int c = doneCount.incrementAndGet();
-                                        long w = doneWork.addAndGet(FILE_WORK_EQUIV_BYTES);
-                                        long now = System.currentTimeMillis();
-                                        long prevMs = lastUiMs.get();
-                                        if (now - prevMs >= 75 && lastUiMs.compareAndSet(prevMs, now)) {
-                                            double frac = 0.15 + 0.84 * Math.min(1.0, (double) w / totalWork);
-                                            cb.onProgress(frac, "Extraindo: " + Math.round(100.0 * w / totalWork) + "% · " + c + " / " + totalFiles);
-                                        }
-                                    }
-                                } catch (RuntimeException re) {
-                                    throw re;
-                                } catch (Exception e) {
-                                    throw new RuntimeException(e);
-                                }
-                            }));
-                        }
-                        continue;
-                    }
-
                     final long fileEstWork = fpf.size + FILE_WORK_EQUIV_BYTES;
                     largeTasks.add(new WorkTask(fileEstWork, () -> {
                         if (cancelled.get()) throw new RuntimeException("Cancelled");
@@ -2222,7 +2106,6 @@ public final class FinalRomSwitchEngine {
                                 0666
                             );
                             try {
-                                try { Os.ftruncate(outFd, fpf.size); } catch (Throwable ignored) {}
                                 for (SegmentSpec seg : fpf.segments) {
                                     ChannelHandle inHandle = chMap.get(seg.uri);
                                     if (inHandle == null) {
@@ -2307,7 +2190,7 @@ public final class FinalRomSwitchEngine {
                         }
                     }));
                 }
-                // Largest files/chunks start first across threads so all 6 threads finish together
+                // Largest files start first across workers so all 4 workers finish together
                 Collections.sort(largeTasks, (a, b) -> Long.compare(b.estWork, a.estWork));
 
                 List<WorkTask> slabTasks = new ArrayList<>();

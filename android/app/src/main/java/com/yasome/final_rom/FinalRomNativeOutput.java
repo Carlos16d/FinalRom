@@ -479,7 +479,7 @@ public final class FinalRomNativeOutput implements AutoCloseable {
                     File cached = dirCache.get(key);
                     if (cached == null) {
                         File nextDir = new File(parentDir, segs.get(j));
-                        if (!nextDir.isDirectory() && !nextDir.mkdirs() && !nextDir.isDirectory()) {
+                        if (!nextDir.isDirectory() && !nextDir.mkdir() && !nextDir.isDirectory()) {
                             throw new IOException("Failed to create folder: " + nextDir.getAbsolutePath());
                         }
                         dirCache.put(key, nextDir);
