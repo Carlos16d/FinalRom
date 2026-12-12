@@ -40,6 +40,8 @@ export interface SwitchFolderExportResult {
   entryCount: number;
   totalBytes: number;
   appliedUpdate: boolean;
+  updateVersion?: number;
+  displayVersion?: string;
 }
 
 export interface SwitchFolderPackResult {
@@ -467,7 +469,8 @@ async function parseSwitchNca(
     ctrKey,
     exefsSection,
     romfsSection,
-    isUpdateBktr: romfsSection?.encryptionType === 4,
+    isUpdateBktr:
+      romfsSection?.encryptionType === 4 || (romfsSection?.indirectSize ?? 0) >= 0x4000,
   };
 }
 
@@ -895,13 +898,65 @@ export async function extractSwitchExeFsRomFsZip(
   prodKeysText: string,
   onProgress?: (msg: string, fraction: number) => void,
   signal?: AbortSignal,
-  extractTarget: 'both' | 'exefs' | 'romfs' = 'both',
+  extractTarget: 'both' | 'exefs' | 'romfs' | 'nca' = 'both',
 ): Promise<SwitchFolderExportResult> {
   if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
   if (files.length === 0) throw new Error('No Switch NSP/XCI files provided.');
-  const wantExefs = extractTarget !== 'romfs';
-  const wantRomfs = extractTarget !== 'exefs';
+  const wantNca = extractTarget === 'nca';
+  const wantExefs = !wantNca && extractTarget !== 'romfs';
+  const wantRomfs = !wantNca && extractTarget !== 'exefs';
 
+  const baseName = files[0].name;
+  const dot = baseName.lastIndexOf('.');
+  const stem = dot === -1 ? baseName : baseName.slice(0, dot);
+
+  interface PlannedZipEntry {
+    archivePath: string;
+    size: number;
+    segments: SegmentSliceSpec[];
+  }
+  const plannedEntries: PlannedZipEntry[] = [];
+  let updateNca: ParsedNcaInfo | null = null;
+  let bestUpdVer = -1;
+  let displayVersion = '';
+
+  if (wantNca) {
+    onProgress?.('Listing container entries...', 0.05);
+    const ncaMap = new Map<string, PlannedZipEntry>();
+    const ZERO8 = new Uint8Array(8);
+    for (const file of files) {
+      if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+      const isXci = file.name.toLowerCase().endsWith('.xci');
+      const entries = isXci ? await readXciEntries(file) : await readPfs0Entries(file);
+      for (const e of entries) {
+        const clean = e.name.replace(/\\/g, '/');
+        const slash = clean.lastIndexOf('/');
+        const leaf = slash >= 0 ? clean.slice(slash + 1) : clean;
+        if (!leaf) continue;
+        ncaMap.set(leaf.toLowerCase(), {
+          archivePath: leaf,
+          size: e.size,
+          segments:
+            e.size > 0
+              ? [
+                  {
+                    file,
+                    ncaFileStart: 0,
+                    rawKey16: null,
+                    upperNonce8: ZERO8,
+                    relInNca: e.offset,
+                    length: e.size,
+                  },
+                ]
+              : [],
+        });
+      }
+    }
+    plannedEntries.push(...ncaMap.values());
+    if (plannedEntries.length === 0) {
+      throw new Error('No files found inside the selected Switch NSP/XCI.');
+    }
+  } else {
   const prodKeys = parseProdKeysMap(prodKeysText);
   const headerKey = prodKeys.get('header_key');
   if (!headerKey || headerKey.length < 32) {
@@ -959,7 +1014,6 @@ export async function extractSwitchExeFsRomFsZip(
   let cnmtBaseCtrl: ParsedNcaInfo | null = null;
   let cnmtUpdProg: ParsedNcaInfo | null = null;
   let cnmtUpdCtrl: ParsedNcaInfo | null = null;
-  let bestUpdVer = -1;
 
   for (const m of metaNcas) {
     if (!m.exefsSection) continue;
@@ -1021,11 +1075,16 @@ export async function extractSwitchExeFsRomFsZip(
   }
 
   let baseNca: ParsedNcaInfo | null = cnmtBaseProg;
-  let updateNca: ParsedNcaInfo | null = cnmtUpdProg;
+  updateNca = cnmtUpdProg;
   for (const n of programNcas) {
     const looksPatch = n.isUpdateBktr || n.titleIdHex.endsWith('800');
     if (!looksPatch && !baseNca) baseNca = n;
-    else if (looksPatch && !updateNca) updateNca = n;
+    else if (looksPatch) {
+      const matchesBase = !baseNca || n.titleIdHex.slice(0, 13) === baseNca.titleIdHex.slice(0, 13);
+      if (!updateNca || (!cnmtUpdProg && matchesBase && (n.isUpdateBktr || !updateNca.isUpdateBktr))) {
+        updateNca = n;
+      }
+    }
   }
   if (baseNca === updateNca) baseNca = null;
   if (!baseNca && updateNca) {
@@ -1038,16 +1097,6 @@ export async function extractSwitchExeFsRomFsZip(
   }
 
   const activeExeFsNca = updateNca?.exefsSection ? updateNca : baseNca!;
-  const baseName = files[0].name;
-  const dot = baseName.lastIndexOf('.');
-  const stem = dot === -1 ? baseName : baseName.slice(0, dot);
-
-  interface PlannedZipEntry {
-    archivePath: string;
-    size: number;
-    segments: SegmentSliceSpec[];
-  }
-  const plannedEntries: PlannedZipEntry[] = [];
 
   // 1. Plan ExeFS (PFS0) entries
   if (wantExefs && activeExeFsNca?.exefsSection) {
@@ -1171,16 +1220,16 @@ export async function extractSwitchExeFsRomFsZip(
     }
   }
 
-  // 2b. Plan Control NCA entries (control.nacp + icon_*.dat) preferring Update Control when extracting full folder
+  // 2b. Plan Control NCA entries (control.nacp + icon_*.dat) & read DisplayVersion
   let ctrlNca = cnmtUpdCtrl ?? cnmtBaseCtrl;
   if (!ctrlNca && controlNcas.length > 0) {
     ctrlNca = controlNcas[0];
     if (updateNca) {
-      const fromUpdateFile = controlNcas.find((c) => c.file === updateNca.file);
+      const fromUpdateFile = controlNcas.find((c) => c.file === updateNca!.file);
       ctrlNca = fromUpdateFile ?? controlNcas[controlNcas.length - 1];
     }
   }
-  if (wantExefs && wantRomfs && ctrlNca) {
+  if (ctrlNca) {
     const cSec = ctrlNca.romfsSection;
     if (cSec) {
       try {
@@ -1196,6 +1245,7 @@ export async function extractSwitchExeFsRomFsZip(
           cRead(cFileOff, cFileSz),
         ]);
         const utf8 = new TextDecoder('utf-8');
+        let nacpVerPromise: Promise<void> | null = null;
         const walkCtrl = (dirOff: number, prefix: string) => {
           let cur = dirOff;
           while (cur !== 0xffffffff && cur + 0x18 <= cDirTbl.length) {
@@ -1215,23 +1265,32 @@ export async function extractSwitchExeFsRomFsZip(
               const fNameSize = readU32LE(cFileTbl, fCur + 0x1c);
               const fName = utf8.decode(cFileTbl.subarray(fCur + 0x20, fCur + 0x20 + fNameSize));
               const relPath = dirPath ? `${dirPath}/${fName}` : fName;
-              plannedEntries.push({
-                archivePath: `control/${relPath}`,
-                size: fSz,
-                segments:
-                  fSz > 0
-                    ? [
-                        {
-                          file: ctrlNca.file,
-                          ncaFileStart: ctrlNca.ncaFileStart,
-                          rawKey16: cSec.encryptionType === 1 ? null : ctrlNca.rawCtrKey,
-                          upperNonce8: cSec.upperNonce8,
-                          relInNca: cSec.startOffset + cSec.ivfcRelOffset + cDataOff + fOff,
-                          length: fSz,
-                        },
-                      ]
-                    : [],
-              });
+              if (fName.toLowerCase() === 'control.nacp' && fSz >= 0x3070 && !nacpVerPromise) {
+                nacpVerPromise = cRead(cDataOff + fOff + 0x3060, 16).then((verBytes) => {
+                  const nul = verBytes.indexOf(0);
+                  const slice = nul >= 0 ? verBytes.subarray(0, nul) : verBytes;
+                  displayVersion = utf8.decode(slice).trim();
+                });
+              }
+              if (wantExefs && wantRomfs) {
+                plannedEntries.push({
+                  archivePath: `control/${relPath}`,
+                  size: fSz,
+                  segments:
+                    fSz > 0
+                      ? [
+                          {
+                            file: ctrlNca.file,
+                            ncaFileStart: ctrlNca.ncaFileStart,
+                            rawKey16: cSec.encryptionType === 1 ? null : ctrlNca.rawCtrKey,
+                            upperNonce8: cSec.upperNonce8,
+                            relInNca: cSec.startOffset + cSec.ivfcRelOffset + cDataOff + fOff,
+                            length: fSz,
+                          },
+                        ]
+                      : [],
+                });
+              }
               fCur = fNext;
             }
             if (firstChild !== 0xffffffff) walkCtrl(firstChild, dirPath);
@@ -1239,10 +1298,12 @@ export async function extractSwitchExeFsRomFsZip(
           }
         };
         walkCtrl(0, '');
+        if (nacpVerPromise) await nacpVerPromise;
       } catch {
         // Ignore non-fatal Control NCA parsing failures
       }
     }
+  }
   }
 
   // 3. Pre-compute deterministic ZIP64 offsets so all workers can run concurrently
@@ -1586,6 +1647,8 @@ export async function extractSwitchExeFsRomFsZip(
     entryCount: plannedEntries.length,
     totalBytes: totalExportedBytes,
     appliedUpdate: Boolean(updateNca),
+    updateVersion: updateNca && bestUpdVer > 0 ? bestUpdVer : undefined,
+    displayVersion: displayVersion || undefined,
   };
 }
 

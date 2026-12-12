@@ -158,6 +158,8 @@ export interface NativeJobExtra {
   memberCount?: number;
   packageCount?: number;
   appliedUpdate?: boolean;
+  updateVersion?: number;
+  displayVersion?: string;
 }
 
 interface NativeJobCallbacks {
@@ -607,7 +609,7 @@ export function runNativeSwitchJob(params: {
   names: string[];
   outputName: string;
   keysText?: string | null;
-  extractTarget?: 'both' | 'exefs' | 'romfs' | 'all' | 'base' | 'update' | 'dlc' | string;
+  extractTarget?: 'both' | 'exefs' | 'romfs' | 'nca' | 'all' | 'base' | 'update' | 'dlc' | string;
   signal?: AbortSignal;
   onProgress?: (fraction: number, message: string) => void;
 }): Promise<{
@@ -617,6 +619,8 @@ export function runNativeSwitchJob(params: {
   memberCount?: number;
   packageCount?: number;
   appliedUpdate?: boolean;
+  updateVersion?: number;
+  displayVersion?: string;
 }> {
   if (!isNativeAndroid() || !window.FinalRomAndroid?.startNativeSwitchJob) {
     return Promise.reject(new Error('Native Android Switch engine unavailable'));
@@ -643,6 +647,8 @@ export function runNativeSwitchJob(params: {
       memberCount: res.extra.memberCount,
       packageCount: res.extra.packageCount,
       appliedUpdate: res.extra.appliedUpdate,
+      updateVersion: res.extra.updateVersion,
+      displayVersion: res.extra.displayVersion,
     }),
   );
 }

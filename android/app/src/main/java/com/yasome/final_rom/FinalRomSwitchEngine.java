@@ -6,6 +6,7 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
+import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
 
@@ -59,7 +60,7 @@ public final class FinalRomSwitchEngine {
     private static final int SLAB_BUF_BYTES = 8 * 1024 * 1024;
     private static final int IVFC_BLOCK = 0x4000;
     private static final int SLAB_SMALL_FILE_MAX = 2 * 1024 * 1024;
-    private static final int SLAB_MAX_GAP = 128 * 1024;
+    private static final int SLAB_MAX_GAP = 512 * 1024;
     private static final long FILE_WORK_EQUIV_BYTES = 2L * 1024 * 1024;
 
     private static final ThreadLocal<Cipher> NCA_CTR_CIPHER = new ThreadLocal<>();
@@ -171,6 +172,61 @@ public final class FinalRomSwitchEngine {
         return out;
     }
 
+    private static int readFdOrChannelIntoKnownSize(
+        FileDescriptor fd,
+        FileChannel ch,
+        long knownSize,
+        long offset,
+        byte[] dst,
+        int dstOff,
+        int length
+    ) throws IOException {
+        if (length <= 0) return 0;
+        long size = knownSize >= 0 ? knownSize : ch.size();
+        if (offset < 0 || offset >= size) return 0;
+        int actual = (int) Math.min(length, size - offset);
+        if (fd != null) {
+            int total = 0;
+            while (total < actual) {
+                try {
+                    int n = Os.pread(fd, dst, dstOff + total, actual - total, offset + total);
+                    if (n <= 0) break;
+                    total += n;
+                } catch (ErrnoException e) {
+                    if (e.errno == OsConstants.EINTR) continue;
+                    if (total == 0 && (e.errno == OsConstants.ESPIPE || e.errno == OsConstants.ENOTSUP)) {
+                        break;
+                    }
+                    throw new IOException("pread failed at " + (offset + total) + ": " + e.getMessage(), e);
+                } catch (Exception e) {
+                    if (total == 0) break;
+                    throw new IOException("pread failed at " + (offset + total), e);
+                }
+            }
+            if (total == actual || total > 0) {
+                return total;
+            }
+        }
+        ByteBuffer bb = ByteBuffer.wrap(dst, dstOff, actual);
+        long pos = offset;
+        while (bb.hasRemaining()) {
+            int n = ch.read(bb, pos);
+            if (n <= 0) break;
+            pos += n;
+        }
+        return (int) (pos - offset);
+    }
+
+    private static byte[] readFdOrChannelSlice(FileDescriptor fd, FileChannel ch, long knownSize, long offset, int length) throws IOException {
+        if (length <= 0) return new byte[0];
+        long size = knownSize >= 0 ? knownSize : ch.size();
+        if (offset < 0 || offset >= size) return new byte[0];
+        int actual = (int) Math.min(length, size - offset);
+        byte[] buf = new byte[actual];
+        int got = readFdOrChannelIntoKnownSize(fd, ch, size, offset, buf, 0, actual);
+        return got == actual ? buf : Arrays.copyOf(buf, got);
+    }
+
     private static byte[] readChannelSlice(FileChannel ch, long offset, int length) throws IOException {
         if (length <= 0) return new byte[0];
         long size = ch.size();
@@ -188,18 +244,7 @@ public final class FinalRomSwitchEngine {
     }
 
     private static int readChannelIntoKnownSize(FileChannel ch, long knownSize, long offset, byte[] dst, int dstOff, int length) throws IOException {
-        if (length <= 0) return 0;
-        long size = knownSize >= 0 ? knownSize : ch.size();
-        if (offset < 0 || offset >= size) return 0;
-        int actual = (int) Math.min(length, size - offset);
-        ByteBuffer bb = ByteBuffer.wrap(dst, dstOff, actual);
-        long pos = offset;
-        while (bb.hasRemaining()) {
-            int n = ch.read(bb, pos);
-            if (n <= 0) break;
-            pos += n;
-        }
-        return (int) (pos - offset);
+        return readFdOrChannelIntoKnownSize(null, ch, knownSize, offset, dst, dstOff, length);
     }
 
     private static void writeDirectFileFast(String path, byte[] buf, int off, int len) throws Exception {
@@ -378,13 +423,27 @@ public final class FinalRomSwitchEngine {
         int length,
         int generationOverride
     ) throws Exception {
+        return decryptNcaCtrRangeCached(null, ch, -1L, ncaFileStart, rawKey16, upperNonce8, relStartInNca, length, generationOverride);
+    }
+
+    private static byte[] decryptNcaCtrRangeCached(
+        FileDescriptor fd,
+        FileChannel ch,
+        long knownSize,
+        long ncaFileStart,
+        byte[] rawKey16,
+        byte[] upperNonce8,
+        long relStartInNca,
+        int length,
+        int generationOverride
+    ) throws Exception {
         if (length <= 0) return new byte[0];
         if (rawKey16 == null) {
-            return readChannelSlice(ch, ncaFileStart + relStartInNca, length);
+            return readFdOrChannelSlice(fd, ch, knownSize, ncaFileStart + relStartInNca, length);
         }
         int padFront = (int) (relStartInNca % 16L);
         long alignedRel = relStartInNca - padFront;
-        byte[] enc = readChannelSlice(ch, ncaFileStart + alignedRel, padFront + length);
+        byte[] enc = readFdOrChannelSlice(fd, ch, knownSize, ncaFileStart + alignedRel, padFront + length);
         byte[] iv = makeNcaCtrIv(upperNonce8, alignedRel, generationOverride);
         Cipher cipher = NCA_CTR_CIPHER.get();
         if (cipher == null) {
@@ -398,6 +457,7 @@ public final class FinalRomSwitchEngine {
     }
 
     private static int decryptNcaCtrIntoBuffer(
+        FileDescriptor fd,
         FileChannel ch,
         long knownChSize,
         long ncaFileStart,
@@ -411,7 +471,7 @@ public final class FinalRomSwitchEngine {
     ) throws Exception {
         if (length <= 0) return 0;
         if (keySpec == null) {
-            int got = readChannelIntoKnownSize(ch, knownChSize, ncaFileStart + relStartInNca, decBuf, 0, length);
+            int got = readFdOrChannelIntoKnownSize(fd, ch, knownChSize, ncaFileStart + relStartInNca, decBuf, 0, length);
             if (got < length) {
                 throw new IOException("Unexpected EOF while reading unencrypted NCA segment (" + got + " < " + length + ")");
             }
@@ -420,7 +480,7 @@ public final class FinalRomSwitchEngine {
         int padFront = (int) (relStartInNca % 16L);
         long alignedRel = relStartInNca - padFront;
         int needed = padFront + length;
-        int got = readChannelIntoKnownSize(ch, knownChSize, ncaFileStart + alignedRel, encBuf, 0, needed);
+        int got = readFdOrChannelIntoKnownSize(fd, ch, knownChSize, ncaFileStart + alignedRel, encBuf, 0, needed);
         if (got < needed) {
             throw new IOException("Unexpected EOF while reading encrypted NCA segment (" + got + " < " + needed + ")");
         }
@@ -1306,16 +1366,65 @@ public final class FinalRomSwitchEngine {
         return s;
     }
 
-    private static byte[] readSecSlice(ContentResolver res, ProgramNca nca, NcaSec sec, long relInSec, int len, int genOverride) throws Exception {
-        try (ParcelFileDescriptor pfd = res.openFileDescriptor(nca.uri, "r");
-             FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
-             FileChannel ch = fis.getChannel()) {
-            long relInNca = sec.startOffset + relInSec;
-            if (sec.encType == 1 || nca.rawCtrKey == null) {
-                return readChannelSlice(ch, nca.ncaStart + relInNca, len);
-            }
-            return decryptNcaCtrRange(ch, nca.ncaStart, nca.rawCtrKey, sec.upperNonce8, relInNca, len, genOverride);
+    private static final class CachedReadHandle {
+        final FileDescriptor fd;
+        final FileChannel ch;
+        final long size;
+        CachedReadHandle(FileDescriptor fd, FileChannel ch, long size) {
+            this.fd = fd;
+            this.ch = ch;
+            this.size = size;
         }
+    }
+
+    private static CachedReadHandle openReadHandle(
+        ContentResolver res,
+        Map<Uri, File> directInputFiles,
+        Map<Uri, CachedReadHandle> cache,
+        List<Closeable> opened,
+        Uri uri
+    ) throws IOException {
+        CachedReadHandle existing = cache.get(uri);
+        if (existing != null) return existing;
+        File df = directInputFiles != null ? directInputFiles.get(uri) : null;
+        FileDescriptor fd;
+        FileChannel ch;
+        if (df != null) {
+            FileInputStream fis = new FileInputStream(df);
+            opened.add(fis);
+            fd = fis.getFD();
+            ch = fis.getChannel();
+        } else {
+            ParcelFileDescriptor pfd = res.openFileDescriptor(uri, "r");
+            if (pfd == null) throw new IOException("Null PFD for " + uri);
+            opened.add(pfd);
+            FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
+            opened.add(fis);
+            fd = pfd.getFileDescriptor();
+            ch = fis.getChannel();
+        }
+        CachedReadHandle h = new CachedReadHandle(fd, ch, ch.size());
+        cache.put(uri, h);
+        return h;
+    }
+
+    private static byte[] readSecSlice(
+        ContentResolver res,
+        Map<Uri, File> directInputFiles,
+        Map<Uri, CachedReadHandle> cache,
+        List<Closeable> opened,
+        ProgramNca nca,
+        NcaSec sec,
+        long relInSec,
+        int len,
+        int genOverride
+    ) throws Exception {
+        CachedReadHandle h = openReadHandle(res, directInputFiles, cache, opened, nca.uri);
+        long relInNca = sec.startOffset + relInSec;
+        if (sec.encType == 1 || nca.rawCtrKey == null) {
+            return readFdOrChannelSlice(h.fd, h.ch, h.size, nca.ncaStart + relInNca, len);
+        }
+        return decryptNcaCtrRangeCached(h.fd, h.ch, h.size, nca.ncaStart, nca.rawCtrKey, sec.upperNonce8, relInNca, len, genOverride);
     }
 
     private static int findBucketEntry(long[] bucketStarts, List<? extends Object> buckets, long target, boolean isIndirect) {
@@ -1445,38 +1554,80 @@ public final class FinalRomSwitchEngine {
         AtomicBoolean cancelled,
         ProgressCallback cb
     ) throws Exception {
-        boolean wantExefs = !"romfs".equalsIgnoreCase(extractTarget);
-        boolean wantRomfs = !"exefs".equalsIgnoreCase(extractTarget);
-        Map<String, byte[]> prodKeys = parseProdKeys(prodKeysText);
-        byte[] headerKey = prodKeys.get("header_key");
-        if (headerKey == null || headerKey.length < 32) {
-            throw new IllegalArgumentException("header_key missing or invalid in prod.keys.");
+        boolean wantNca = "nca".equalsIgnoreCase(extractTarget);
+        boolean wantExefs = !wantNca && !"romfs".equalsIgnoreCase(extractTarget);
+        boolean wantRomfs = !wantNca && !"exefs".equalsIgnoreCase(extractTarget);
+        Map<String, byte[]> prodKeys = null;
+        byte[] headerKey = null;
+        if (!wantNca) {
+            prodKeys = parseProdKeys(prodKeysText);
+            headerKey = prodKeys.get("header_key");
+            if (headerKey == null || headerKey.length < 32) {
+                throw new IllegalArgumentException("header_key missing or invalid in prod.keys.");
+            }
         }
 
         ContentResolver resolver = ctx.getContentResolver();
-        Map<String, byte[]> ticketMap = new HashMap<>();
-        final class NcaRef {
-            final Uri uri;
-            final String name;
-            final long offset;
-            final long size;
-            NcaRef(Uri u, String n, long o, long s) { uri = u; name = n; offset = o; size = s; }
+        final Map<Uri, File> directInputFiles = new HashMap<>();
+        for (Uri u : uris) {
+            File df = FinalRomNativeOutput.resolveSourceFileOrDir(ctx, u);
+            if (df != null && df.isFile() && df.canRead()) {
+                directInputFiles.put(u, df);
+            }
         }
-        List<NcaRef> ncaRefs = new ArrayList<>();
 
-        cb.onProgress(0.04, "Analisando pacotes Switch & tickets…");
-        for (int i = 0; i < uris.size(); i++) {
-            if (cancelled.get()) throw new RuntimeException("Cancelled");
-            Uri u = uris.get(i);
-            try (ParcelFileDescriptor pfd = resolver.openFileDescriptor(u, "r");
-                 FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
-                 FileChannel ch = fis.getChannel()) {
+        final Map<Uri, CachedReadHandle> metaCache = new HashMap<>();
+        final List<Closeable> metaCloseables = new ArrayList<>();
+        List<PlannedFile> planned = new ArrayList<>();
+        ProgramNca updateNca = null;
+        long bestUpdVer = -1L;
+        String displayVersion = "";
+
+        try {
+            if (wantNca) {
+                Map<String, PlannedFile> ncaPlanned = new LinkedHashMap<>();
+                cb.onProgress(0.04, "Listando arquivos do NSP/XCI…");
+                for (int i = 0; i < uris.size(); i++) {
+                    if (cancelled.get()) throw new RuntimeException("Cancelled");
+                    Uri u = uris.get(i);
+                    CachedReadHandle h = openReadHandle(resolver, directInputFiles, metaCache, metaCloseables, u);
+                    boolean isXci = names.get(i).toLowerCase(Locale.ROOT).endsWith(".xci");
+                    List<ContainerEntry> entries = isXci ? readXciEntries(h.ch) : readPfs0Entries(h.ch);
+                    for (ContainerEntry e : entries) {
+                        String clean = e.name.replace('\\', '/');
+                        int slash = clean.lastIndexOf('/');
+                        String leaf = slash >= 0 ? clean.substring(slash + 1) : clean;
+                        if (leaf.isEmpty()) continue;
+                        List<SegmentSpec> segs = new ArrayList<>();
+                        if (e.size > 0) {
+                            segs.add(new SegmentSpec(u, 0L, null, new byte[8], -1, e.offset, e.size));
+                        }
+                        ncaPlanned.put(leaf.toLowerCase(Locale.ROOT), new PlannedFile(leaf, e.size, segs));
+                    }
+                }
+                planned.addAll(ncaPlanned.values());
+            } else {
+            Map<String, byte[]> ticketMap = new HashMap<>();
+            final class NcaRef {
+                final Uri uri;
+                final String name;
+                final long offset;
+                final long size;
+                NcaRef(Uri u, String n, long o, long s) { uri = u; name = n; offset = o; size = s; }
+            }
+            List<NcaRef> ncaRefs = new ArrayList<>();
+
+            cb.onProgress(0.04, "Analisando pacotes Switch & tickets…");
+            for (int i = 0; i < uris.size(); i++) {
+                if (cancelled.get()) throw new RuntimeException("Cancelled");
+                Uri u = uris.get(i);
+                CachedReadHandle h = openReadHandle(resolver, directInputFiles, metaCache, metaCloseables, u);
                 boolean isXci = names.get(i).toLowerCase(Locale.ROOT).endsWith(".xci");
-                List<ContainerEntry> entries = isXci ? readXciEntries(ch) : readPfs0Entries(ch);
+                List<ContainerEntry> entries = isXci ? readXciEntries(h.ch) : readPfs0Entries(h.ch);
                 for (ContainerEntry e : entries) {
                     String lower = e.name.toLowerCase(Locale.ROOT);
                     if (lower.endsWith(".tik") && e.size >= 0x2c0) {
-                        byte[] tik = readChannelSlice(ch, e.offset, 0x2c0);
+                        byte[] tik = readFdOrChannelSlice(h.fd, h.ch, h.size, e.offset, 0x2c0);
                         String rightsHex = bytesToHex(tik, 0x2a0, 16);
                         ticketMap.put(rightsHex, Arrays.copyOfRange(tik, 0x180, 0x190));
                     } else if (lower.endsWith(".nca") && e.size >= 0xc00) {
@@ -1484,18 +1635,15 @@ public final class FinalRomSwitchEngine {
                     }
                 }
             }
-        }
 
-        List<ProgramNca> programs = new ArrayList<>();
-        List<ProgramNca> controls = new ArrayList<>();
-        List<ProgramNca> metas = new ArrayList<>();
-        Map<String, ProgramNca> ncaByLowerName = new HashMap<>();
-        for (NcaRef ref : ncaRefs) {
-            if (cancelled.get()) throw new RuntimeException("Cancelled");
-            try (ParcelFileDescriptor pfd = resolver.openFileDescriptor(ref.uri, "r");
-                 FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
-                 FileChannel ch = fis.getChannel()) {
-                byte[] rawHdr = readChannelSlice(ch, ref.offset, 0xc00);
+            List<ProgramNca> programs = new ArrayList<>();
+            List<ProgramNca> controls = new ArrayList<>();
+            List<ProgramNca> metas = new ArrayList<>();
+            Map<String, ProgramNca> ncaByLowerName = new HashMap<>();
+            for (NcaRef ref : ncaRefs) {
+                if (cancelled.get()) throw new RuntimeException("Cancelled");
+                CachedReadHandle h = openReadHandle(resolver, directInputFiles, metaCache, metaCloseables, ref.uri);
+                byte[] rawHdr = readFdOrChannelSlice(h.fd, h.ch, h.size, ref.offset, 0xc00);
                 byte[] decHdr = decryptNcaHeader(rawHdr, headerKey);
                 int contentType = decHdr[0x205] & 0xff;
                 if (contentType != 0 && contentType != 1 && contentType != 2) continue;
@@ -1536,7 +1684,7 @@ public final class FinalRomSwitchEngine {
                 }
                 ncaByLowerName.put(ref.name.toLowerCase(Locale.ROOT), p);
                 if (contentType == 0) {
-                    p.isUpdateBktr = p.romfs != null && p.romfs.encType == 4;
+                    p.isUpdateBktr = p.romfs != null && (p.romfs.encType == 4 || p.romfs.indirectSize >= 0x4000);
                     programs.add(p);
                 } else if (contentType == 1) {
                     metas.add(p);
@@ -1544,264 +1692,282 @@ public final class FinalRomSwitchEngine {
                     controls.add(p);
                 }
             }
-        }
 
-        if (programs.isEmpty()) throw new IllegalArgumentException("No Program NCA found inside selected NSP/XCI files.");
+            if (programs.isEmpty()) throw new IllegalArgumentException("No Program NCA found inside selected NSP/XCI files.");
 
-        // Use .cnmt metadata when present to reliably pair Base (0x80) and highest-version Update (0x81)
-        // even for non-BKTR updates, ExeFS-only updates, or multi-update packages.
-        ProgramNca cnmtBaseProg = null;
-        ProgramNca cnmtBaseCtrl = null;
-        ProgramNca cnmtUpdProg = null;
-        ProgramNca cnmtUpdCtrl = null;
-        long bestUpdVer = -1L;
+            ProgramNca cnmtBaseProg = null;
+            ProgramNca cnmtBaseCtrl = null;
+            ProgramNca cnmtUpdProg = null;
+            ProgramNca cnmtUpdCtrl = null;
 
-        for (ProgramNca m : metas) {
-            if (m.exefs == null) continue;
-            try {
-                NcaSec pfsSec = m.exefs;
-                byte[] pfsPrefix = readSecSlice(resolver, m, pfsSec, pfsSec.pfs0Offset, 0x10, -1);
-                if (!"PFS0".equals(new String(pfsPrefix, 0, 4, StandardCharsets.US_ASCII))) continue;
-                int fCount = (int) readU32LE(pfsPrefix, 4);
-                int strSize = (int) readU32LE(pfsPrefix, 8);
-                int tblSize = fCount * 0x18 + strSize;
-                byte[] pfsTbl = readSecSlice(resolver, m, pfsSec, pfsSec.pfs0Offset + 0x10, tblSize, -1);
-                byte[] strBytes = Arrays.copyOfRange(pfsTbl, fCount * 0x18, pfsTbl.length);
-                long dataBase = pfsSec.pfs0Offset + 0x10 + tblSize;
-                byte[] cnmtBytes = null;
-                for (int i = 0; i < fCount; i++) {
-                    long fOff = readU64LE(pfsTbl, i * 0x18);
-                    long fSz = readU64LE(pfsTbl, i * 0x18 + 8);
-                    int nOff = (int) readU32LE(pfsTbl, i * 0x18 + 16);
-                    String fn = readCString(strBytes, nOff);
-                    if (fn.toLowerCase(Locale.ROOT).endsWith(".cnmt") && fSz >= 0x20) {
-                        cnmtBytes = readSecSlice(resolver, m, pfsSec, dataBase + fOff, (int) fSz, -1);
-                        break;
+            for (ProgramNca m : metas) {
+                if (m.exefs == null) continue;
+                try {
+                    NcaSec pfsSec = m.exefs;
+                    byte[] pfsPrefix = readSecSlice(resolver, directInputFiles, metaCache, metaCloseables, m, pfsSec, pfsSec.pfs0Offset, 0x10, -1);
+                    if (!"PFS0".equals(new String(pfsPrefix, 0, 4, StandardCharsets.US_ASCII))) continue;
+                    int fCount = (int) readU32LE(pfsPrefix, 4);
+                    int strSize = (int) readU32LE(pfsPrefix, 8);
+                    int tblSize = fCount * 0x18 + strSize;
+                    byte[] pfsTbl = readSecSlice(resolver, directInputFiles, metaCache, metaCloseables, m, pfsSec, pfsSec.pfs0Offset + 0x10, tblSize, -1);
+                    byte[] strBytes = Arrays.copyOfRange(pfsTbl, fCount * 0x18, pfsTbl.length);
+                    long dataBase = pfsSec.pfs0Offset + 0x10 + tblSize;
+                    byte[] cnmtBytes = null;
+                    for (int i = 0; i < fCount; i++) {
+                        long fOff = readU64LE(pfsTbl, i * 0x18);
+                        long fSz = readU64LE(pfsTbl, i * 0x18 + 8);
+                        int nOff = (int) readU32LE(pfsTbl, i * 0x18 + 16);
+                        String fn = readCString(strBytes, nOff);
+                        if (fn.toLowerCase(Locale.ROOT).endsWith(".cnmt") && fSz >= 0x20) {
+                            cnmtBytes = readSecSlice(resolver, directInputFiles, metaCache, metaCloseables, m, pfsSec, dataBase + fOff, (int) fSz, -1);
+                            break;
+                        }
                     }
-                }
-                if (cnmtBytes == null || cnmtBytes.length < 0x20) continue;
-                long tid = readU64LE(cnmtBytes, 0x00);
-                long ver = readU32LE(cnmtBytes, 0x08);
-                int rawType = cnmtBytes[0x0c] & 0xff;
-                int extSize = readU16LE(cnmtBytes, 0x0e);
-                int cnt = readU16LE(cnmtBytes, 0x10);
-                String kind = classifyCnmtKind(rawType, tid);
-                if (!"base".equals(kind) && !"update".equals(kind)) continue;
+                    if (cnmtBytes == null || cnmtBytes.length < 0x20) continue;
+                    long tid = readU64LE(cnmtBytes, 0x00);
+                    long ver = readU32LE(cnmtBytes, 0x08);
+                    int rawType = cnmtBytes[0x0c] & 0xff;
+                    int extSize = readU16LE(cnmtBytes, 0x0e);
+                    int cnt = readU16LE(cnmtBytes, 0x10);
+                    String kind = classifyCnmtKind(rawType, tid);
+                    if (!"base".equals(kind) && !"update".equals(kind)) continue;
 
-                ProgramNca foundProg = null;
-                ProgramNca foundCtrl = null;
-                int tableOff = 0x20 + extSize;
-                for (int c = 0; c < cnt; c++) {
-                    int recOff = tableOff + c * 0x38;
-                    if (recOff + 0x38 > cnmtBytes.length) break;
-                    String cid = bytesToHex(cnmtBytes, recOff + 0x20, 16);
-                    int recType = cnmtBytes[recOff + 0x36] & 0xff;
-                    ProgramNca hit = ncaByLowerName.get(cid + ".nca");
-                    if (hit == null) continue;
-                    if (recType == 1 && foundProg == null) foundProg = hit;
-                    else if (recType == 3 && foundCtrl == null) foundCtrl = hit;
+                    ProgramNca foundProg = null;
+                    ProgramNca foundCtrl = null;
+                    int tableOff = 0x20 + extSize;
+                    for (int c = 0; c < cnt; c++) {
+                        int recOff = tableOff + c * 0x38;
+                        if (recOff + 0x38 > cnmtBytes.length) break;
+                        String cid = bytesToHex(cnmtBytes, recOff + 0x20, 16);
+                        int recType = cnmtBytes[recOff + 0x36] & 0xff;
+                        ProgramNca hit = ncaByLowerName.get(cid + ".nca");
+                        if (hit == null) continue;
+                        if (recType == 1 && foundProg == null) foundProg = hit;
+                        else if (recType == 3 && foundCtrl == null) foundCtrl = hit;
+                    }
+                    if ("base".equals(kind) && foundProg != null && cnmtBaseProg == null) {
+                        cnmtBaseProg = foundProg;
+                        cnmtBaseCtrl = foundCtrl;
+                    } else if ("update".equals(kind) && foundProg != null && ver >= bestUpdVer) {
+                        bestUpdVer = ver;
+                        cnmtUpdProg = foundProg;
+                        cnmtUpdCtrl = foundCtrl;
+                    }
+                } catch (Exception ignored) {
                 }
-                if ("base".equals(kind) && foundProg != null && cnmtBaseProg == null) {
-                    cnmtBaseProg = foundProg;
-                    cnmtBaseCtrl = foundCtrl;
-                } else if ("update".equals(kind) && foundProg != null && ver >= bestUpdVer) {
-                    bestUpdVer = ver;
-                    cnmtUpdProg = foundProg;
-                    cnmtUpdCtrl = foundCtrl;
-                }
-            } catch (Exception ignored) {
             }
-        }
 
-        ProgramNca baseNca = cnmtBaseProg;
-        ProgramNca updateNca = cnmtUpdProg;
-        for (ProgramNca p : programs) {
-            boolean looksPatch = p.isUpdateBktr || ((p.titleId & 0xfffL) == 0x800L);
-            if (!looksPatch && baseNca == null) baseNca = p;
-            else if (looksPatch && updateNca == null) updateNca = p;
-        }
-        if (baseNca == updateNca) baseNca = null;
-        if (baseNca == null && updateNca != null) {
+            ProgramNca baseNca = cnmtBaseProg;
+            updateNca = cnmtUpdProg;
             for (ProgramNca p : programs) {
-                if (p != updateNca) { baseNca = p; break; }
-            }
-        }
-        if (updateNca != null && updateNca.isUpdateBktr && baseNca == null) {
-            throw new IllegalArgumentException("Only an Update NCA was detected. Include the Base game NSP/XCI too.");
-        }
-
-        List<PlannedFile> planned = new ArrayList<>();
-
-        // 1. ExeFS entries
-        ProgramNca exeNca = (updateNca != null && updateNca.exefs != null) ? updateNca : baseNca;
-        if (wantExefs && exeNca != null && exeNca.exefs != null) {
-            cb.onProgress(0.08, "Lendo ExeFS…");
-            NcaSec sec = exeNca.exefs;
-            byte[] pfsPrefix = readSecSlice(resolver, exeNca, sec, sec.pfs0Offset, 0x10, -1);
-            if ("PFS0".equals(new String(pfsPrefix, 0, 4, StandardCharsets.US_ASCII))) {
-                int fCount = (int) readU32LE(pfsPrefix, 4);
-                int strSize = (int) readU32LE(pfsPrefix, 8);
-                int metaSize = fCount * 0x18 + strSize;
-                byte[] meta = readSecSlice(resolver, exeNca, sec, sec.pfs0Offset + 0x10, metaSize, -1);
-                byte[] strBytes = Arrays.copyOfRange(meta, fCount * 0x18, meta.length);
-                long dataBase = sec.pfs0Offset + 0x10 + metaSize;
-                for (int i = 0; i < fCount; i++) {
-                    long off = readU64LE(meta, i * 0x18);
-                    long sz = readU64LE(meta, i * 0x18 + 8);
-                    int nOff = (int) readU32LE(meta, i * 0x18 + 16);
-                    String fn = readCString(strBytes, nOff);
-                    List<SegmentSpec> segs = new ArrayList<>();
-                    if (sz > 0) {
-                        segs.add(new SegmentSpec(
-                            exeNca.uri, exeNca.ncaStart, sec.encType == 1 ? null : exeNca.rawCtrKey,
-                            sec.upperNonce8, -1, sec.startOffset + dataBase + off, sz
-                        ));
+                boolean looksPatch = p.isUpdateBktr || ((p.titleId & 0xfffL) == 0x800L);
+                if (!looksPatch && baseNca == null) baseNca = p;
+                else if (looksPatch) {
+                    boolean matchesBase = baseNca == null || (p.titleId & ~0xfffL) == (baseNca.titleId & ~0xfffL);
+                    if (updateNca == null || (cnmtUpdProg == null && matchesBase && (p.isUpdateBktr || !updateNca.isUpdateBktr))) {
+                        updateNca = p;
                     }
-                    planned.add(new PlannedFile("exefs/" + fn, sz, segs));
                 }
             }
-        }
+            if (baseNca == updateNca) baseNca = null;
+            if (baseNca == null && updateNca != null) {
+                for (ProgramNca p : programs) {
+                    if (p != updateNca) { baseNca = p; break; }
+                }
+            }
+            if (updateNca != null && updateNca.isUpdateBktr && baseNca == null) {
+                throw new IllegalArgumentException("Only an Update NCA was detected. Include the Base game NSP/XCI too.");
+            }
 
-        // 2. RomFS entries (with BKTR or full replacement update applied; falls back to base if update is ExeFS-only)
-        ProgramNca activeRomfsUpd = (updateNca != null && updateNca.romfs != null) ? updateNca : null;
-        ProgramNca romfsNca = activeRomfsUpd != null ? activeRomfsUpd : baseNca;
-        if (wantRomfs && romfsNca != null && romfsNca.romfs != null) {
-            cb.onProgress(0.12, activeRomfsUpd != null ? "Aplicando Update & indexando RomFS…" : "Indexando RomFS…");
-            long[] indStarts = new long[0];
-            List<List<IndirectEntry>> indBuckets = new ArrayList<>();
-            long[] ctrStarts = new long[0];
-            List<List<CtrExEntry>> ctrBuckets = new ArrayList<>();
-
-            if (activeRomfsUpd != null && activeRomfsUpd.isUpdateBktr && activeRomfsUpd.romfs != null) {
-                NcaSec uSec = activeRomfsUpd.romfs;
-                if (uSec.indirectSize >= 0x4000) {
-                    byte[] tbl = readSecSlice(resolver, activeRomfsUpd, uSec, uSec.indirectOffset, (int) uSec.indirectSize, -1);
-                    int bCnt = (int) readU32LE(tbl, 4);
-                    indStarts = new long[bCnt];
-                    for (int b = 0; b < bCnt; b++) indStarts[b] = readU64LE(tbl, 0x10 + b * 8);
-                    for (int b = 0; b < bCnt; b++) {
-                        int base = 0x4000 + b * 0x4000;
-                        int cnt = base + 16 <= tbl.length ? (int) readU32LE(tbl, base + 4) : 0;
-                        List<IndirectEntry> list = new ArrayList<>(cnt);
-                        for (int e = 0; e < cnt; e++) {
-                            int eOff = base + 16 + e * 20;
-                            if (eOff + 20 > tbl.length) break;
-                            IndirectEntry ie = new IndirectEntry();
-                            ie.virtualOffset = readU64LE(tbl, eOff);
-                            ie.physicalOffset = readU64LE(tbl, eOff + 8);
-                            ie.isPatch = readU32LE(tbl, eOff + 16) != 0;
-                            list.add(ie);
+            // 1. ExeFS entries
+            ProgramNca exeNca = (updateNca != null && updateNca.exefs != null) ? updateNca : baseNca;
+            if (wantExefs && exeNca != null && exeNca.exefs != null) {
+                cb.onProgress(0.08, "Lendo ExeFS…");
+                NcaSec sec = exeNca.exefs;
+                byte[] pfsPrefix = readSecSlice(resolver, directInputFiles, metaCache, metaCloseables, exeNca, sec, sec.pfs0Offset, 0x10, -1);
+                if ("PFS0".equals(new String(pfsPrefix, 0, 4, StandardCharsets.US_ASCII))) {
+                    int fCount = (int) readU32LE(pfsPrefix, 4);
+                    int strSize = (int) readU32LE(pfsPrefix, 8);
+                    int metaSize = fCount * 0x18 + strSize;
+                    byte[] meta = readSecSlice(resolver, directInputFiles, metaCache, metaCloseables, exeNca, sec, sec.pfs0Offset + 0x10, metaSize, -1);
+                    byte[] strBytes = Arrays.copyOfRange(meta, fCount * 0x18, meta.length);
+                    long dataBase = sec.pfs0Offset + 0x10 + metaSize;
+                    for (int i = 0; i < fCount; i++) {
+                        long off = readU64LE(meta, i * 0x18);
+                        long sz = readU64LE(meta, i * 0x18 + 8);
+                        int nOff = (int) readU32LE(meta, i * 0x18 + 16);
+                        String fn = readCString(strBytes, nOff);
+                        List<SegmentSpec> segs = new ArrayList<>();
+                        if (sz > 0) {
+                            segs.add(new SegmentSpec(
+                                exeNca.uri, exeNca.ncaStart, sec.encType == 1 ? null : exeNca.rawCtrKey,
+                                sec.upperNonce8, -1, sec.startOffset + dataBase + off, sz
+                            ));
                         }
-                        indBuckets.add(list);
+                        planned.add(new PlannedFile("exefs/" + fn, sz, segs));
                     }
                 }
-                if (uSec.aesCtrExSize >= 0x4000) {
-                    byte[] tbl = readSecSlice(resolver, activeRomfsUpd, uSec, uSec.aesCtrExOffset, (int) uSec.aesCtrExSize, -1);
-                    int bCnt = (int) readU32LE(tbl, 4);
-                    ctrStarts = new long[bCnt];
-                    for (int b = 0; b < bCnt; b++) ctrStarts[b] = readU64LE(tbl, 0x10 + b * 8);
-                    for (int b = 0; b < bCnt; b++) {
-                        int base = 0x4000 + b * 0x4000;
-                        int cnt = base + 16 <= tbl.length ? (int) readU32LE(tbl, base + 4) : 0;
-                        List<CtrExEntry> list = new ArrayList<>(cnt);
-                        for (int e = 0; e < cnt; e++) {
-                            int eOff = base + 16 + e * 16;
-                            if (eOff + 16 > tbl.length) break;
-                            CtrExEntry ce = new CtrExEntry();
-                            ce.offset = readU64LE(tbl, eOff);
-                            ce.generation = (int) readU32LE(tbl, eOff + 12);
-                            list.add(ce);
+            }
+
+            // 2. RomFS entries (with BKTR or full replacement update applied; falls back to base if update is ExeFS-only)
+            ProgramNca activeRomfsUpd = (updateNca != null && updateNca.romfs != null) ? updateNca : null;
+            ProgramNca romfsNca = activeRomfsUpd != null ? activeRomfsUpd : baseNca;
+            if (wantRomfs && romfsNca != null && romfsNca.romfs != null) {
+                cb.onProgress(0.12, activeRomfsUpd != null ? "Aplicando Update & indexando RomFS…" : "Indexando RomFS…");
+                long[] indStarts = new long[0];
+                List<List<IndirectEntry>> indBuckets = new ArrayList<>();
+                long[] ctrStarts = new long[0];
+                List<List<CtrExEntry>> ctrBuckets = new ArrayList<>();
+
+                if (activeRomfsUpd != null && activeRomfsUpd.isUpdateBktr && activeRomfsUpd.romfs != null) {
+                    NcaSec uSec = activeRomfsUpd.romfs;
+                    if (uSec.indirectSize >= 0x4000) {
+                        byte[] tbl = readSecSlice(resolver, directInputFiles, metaCache, metaCloseables, activeRomfsUpd, uSec, uSec.indirectOffset, (int) uSec.indirectSize, -1);
+                        int bCnt = (int) readU32LE(tbl, 4);
+                        indStarts = new long[bCnt];
+                        for (int b = 0; b < bCnt; b++) indStarts[b] = readU64LE(tbl, 0x10 + b * 8);
+                        for (int b = 0; b < bCnt; b++) {
+                            int base = 0x4000 + b * 0x4000;
+                            int cnt = base + 16 <= tbl.length ? (int) readU32LE(tbl, base + 4) : 0;
+                            List<IndirectEntry> list = new ArrayList<>(cnt);
+                            for (int e = 0; e < cnt; e++) {
+                                int eOff = base + 16 + e * 20;
+                                if (eOff + 20 > tbl.length) break;
+                                IndirectEntry ie = new IndirectEntry();
+                                ie.virtualOffset = readU64LE(tbl, eOff);
+                                ie.physicalOffset = readU64LE(tbl, eOff + 8);
+                                ie.isPatch = readU32LE(tbl, eOff + 16) != 0;
+                                list.add(ie);
+                            }
+                            indBuckets.add(list);
                         }
-                        ctrBuckets.add(list);
+                    }
+                    if (uSec.aesCtrExSize >= 0x4000) {
+                        byte[] tbl = readSecSlice(resolver, directInputFiles, metaCache, metaCloseables, activeRomfsUpd, uSec, uSec.aesCtrExOffset, (int) uSec.aesCtrExSize, -1);
+                        int bCnt = (int) readU32LE(tbl, 4);
+                        ctrStarts = new long[bCnt];
+                        for (int b = 0; b < bCnt; b++) ctrStarts[b] = readU64LE(tbl, 0x10 + b * 8);
+                        for (int b = 0; b < bCnt; b++) {
+                            int base = 0x4000 + b * 0x4000;
+                            int cnt = base + 16 <= tbl.length ? (int) readU32LE(tbl, base + 4) : 0;
+                            List<CtrExEntry> list = new ArrayList<>(cnt);
+                            for (int e = 0; e < cnt; e++) {
+                                int eOff = base + 16 + e * 16;
+                                if (eOff + 16 > tbl.length) break;
+                                CtrExEntry ce = new CtrExEntry();
+                                ce.offset = readU64LE(tbl, eOff);
+                                ce.generation = (int) readU32LE(tbl, eOff + 12);
+                                list.add(ce);
+                            }
+                            ctrBuckets.add(list);
+                        }
+                    }
+                }
+
+                byte[] hdr = readRomfsVirtualRange(resolver, directInputFiles, metaCache, metaCloseables, 0, 0x50, baseNca, activeRomfsUpd, indStarts, indBuckets, ctrStarts, ctrBuckets);
+                long dirMetaOff = readU64LE(hdr, 0x18);
+                long dirMetaSize = readU64LE(hdr, 0x20);
+                long fileMetaOff = readU64LE(hdr, 0x38);
+                long fileMetaSize = readU64LE(hdr, 0x40);
+                long dataOffset = readU64LE(hdr, 0x48);
+
+                byte[] dirTable = readRomfsVirtualRange(resolver, directInputFiles, metaCache, metaCloseables, dirMetaOff, (int) dirMetaSize, baseNca, activeRomfsUpd, indStarts, indBuckets, ctrStarts, ctrBuckets);
+                byte[] fileTable = readRomfsVirtualRange(resolver, directInputFiles, metaCache, metaCloseables, fileMetaOff, (int) fileMetaSize, baseNca, activeRomfsUpd, indStarts, indBuckets, ctrStarts, ctrBuckets);
+
+                List<String> rfPaths = new ArrayList<>();
+                List<Long> rfOffs = new ArrayList<>();
+                List<Long> rfSizes = new ArrayList<>();
+                walkRomfsDirTyped(dirTable, fileTable, 0, "", dataOffset, rfPaths, rfOffs, rfSizes);
+
+                Integer[] order = new Integer[rfPaths.size()];
+                for (int i = 0; i < order.length; i++) order[i] = i;
+                Arrays.sort(order, (a, b) -> Long.compare(rfOffs.get(a), rfOffs.get(b)));
+
+                for (int idx : order) {
+                    long sz = rfSizes.get(idx);
+                    planned.add(new PlannedFile(
+                        "romfs/" + rfPaths.get(idx),
+                        sz,
+                        resolveRomfsSegments(rfOffs.get(idx), sz, baseNca, activeRomfsUpd, indStarts, indBuckets, ctrStarts, ctrBuckets)
+                    ));
+                }
+            }
+
+            // 3. Control NCA entries (control.nacp + icon_*.dat) & DisplayVersion check
+            ProgramNca selectedCtrl = cnmtUpdCtrl != null ? cnmtUpdCtrl : cnmtBaseCtrl;
+            if (selectedCtrl == null && !controls.isEmpty()) {
+                selectedCtrl = controls.get(0);
+                if (updateNca != null) {
+                    for (ProgramNca c : controls) {
+                        if (c.uri.equals(updateNca.uri)) {
+                            selectedCtrl = c;
+                        }
+                    }
+                    if (selectedCtrl == controls.get(0) && controls.size() > 1) {
+                        selectedCtrl = controls.get(controls.size() - 1);
                     }
                 }
             }
+            if (selectedCtrl != null && selectedCtrl.romfs != null) {
+                ProgramNca ctrlNca = selectedCtrl;
+                try {
+                    NcaSec cSec = ctrlNca.romfs;
+                    byte[] cHdr = readSecSlice(resolver, directInputFiles, metaCache, metaCloseables, ctrlNca, cSec, cSec.ivfcRelOffset, 0x50, -1);
+                    long cDirOff = readU64LE(cHdr, 0x18);
+                    long cDirSz = readU64LE(cHdr, 0x20);
+                    long cFileOff = readU64LE(cHdr, 0x38);
+                    long cFileSz = readU64LE(cHdr, 0x40);
+                    long cDataOff = readU64LE(cHdr, 0x48);
+                    byte[] cDirTbl = readSecSlice(resolver, directInputFiles, metaCache, metaCloseables, ctrlNca, cSec, cSec.ivfcRelOffset + cDirOff, (int) cDirSz, -1);
+                    byte[] cFileTbl = readSecSlice(resolver, directInputFiles, metaCache, metaCloseables, ctrlNca, cSec, cSec.ivfcRelOffset + cFileOff, (int) cFileSz, -1);
 
-            byte[] hdr = readRomfsVirtualRange(resolver, 0, 0x50, baseNca, activeRomfsUpd, indStarts, indBuckets, ctrStarts, ctrBuckets);
-            long dirMetaOff = readU64LE(hdr, 0x18);
-            long dirMetaSize = readU64LE(hdr, 0x20);
-            long fileMetaOff = readU64LE(hdr, 0x38);
-            long fileMetaSize = readU64LE(hdr, 0x40);
-            long dataOffset = readU64LE(hdr, 0x48);
+                    List<String> cPaths = new ArrayList<>();
+                    List<Long> cOffs = new ArrayList<>();
+                    List<Long> cSizes = new ArrayList<>();
+                    walkRomfsDirTyped(cDirTbl, cFileTbl, 0, "", cDataOff, cPaths, cOffs, cSizes);
 
-            byte[] dirTable = readRomfsVirtualRange(resolver, dirMetaOff, (int) dirMetaSize, baseNca, activeRomfsUpd, indStarts, indBuckets, ctrStarts, ctrBuckets);
-            byte[] fileTable = readRomfsVirtualRange(resolver, fileMetaOff, (int) fileMetaSize, baseNca, activeRomfsUpd, indStarts, indBuckets, ctrStarts, ctrBuckets);
-
-            List<String> rfPaths = new ArrayList<>();
-            List<Long> rfOffs = new ArrayList<>();
-            List<Long> rfSizes = new ArrayList<>();
-            walkRomfsDirTyped(dirTable, fileTable, 0, "", dataOffset, rfPaths, rfOffs, rfSizes);
-
-            Integer[] order = new Integer[rfPaths.size()];
-            for (int i = 0; i < order.length; i++) order[i] = i;
-            Arrays.sort(order, (a, b) -> Long.compare(rfOffs.get(a), rfOffs.get(b)));
-
-            for (int idx : order) {
-                long sz = rfSizes.get(idx);
-                planned.add(new PlannedFile(
-                    "romfs/" + rfPaths.get(idx),
-                    sz,
-                    resolveRomfsSegments(rfOffs.get(idx), sz, baseNca, activeRomfsUpd, indStarts, indBuckets, ctrStarts, ctrBuckets)
-                ));
-            }
-        }
-
-        // 3. Control NCA entries (control.nacp + icon_*.dat) preferring Update Control when extracting full folder
-        ProgramNca selectedCtrl = cnmtUpdCtrl != null ? cnmtUpdCtrl : cnmtBaseCtrl;
-        if (selectedCtrl == null && !controls.isEmpty()) {
-            selectedCtrl = controls.get(0);
-            if (updateNca != null) {
-                for (ProgramNca c : controls) {
-                    if (c.uri.equals(updateNca.uri)) {
-                        selectedCtrl = c;
+                    for (int idx = 0; idx < cPaths.size(); idx++) {
+                        long sz = cSizes.get(idx);
+                        if ("control.nacp".equalsIgnoreCase(cPaths.get(idx)) && sz >= 0x3070) {
+                            byte[] verBytes = readSecSlice(resolver, directInputFiles, metaCache, metaCloseables, ctrlNca, cSec, cSec.ivfcRelOffset + cOffs.get(idx) + 0x3060, 16, -1);
+                            int z = 0;
+                            while (z < verBytes.length && verBytes[z] != 0) z++;
+                            if (z > 0) {
+                                displayVersion = new String(verBytes, 0, z, StandardCharsets.UTF_8).trim();
+                            }
+                        }
+                        if (wantExefs && wantRomfs) {
+                            List<SegmentSpec> segs = new ArrayList<>();
+                            if (sz > 0) {
+                                segs.add(new SegmentSpec(
+                                    ctrlNca.uri,
+                                    ctrlNca.ncaStart,
+                                    cSec.encType == 1 ? null : ctrlNca.rawCtrKey,
+                                    cSec.upperNonce8,
+                                    -1,
+                                    cSec.startOffset + cSec.ivfcRelOffset + cOffs.get(idx),
+                                    sz
+                                ));
+                            }
+                            planned.add(new PlannedFile("control/" + cPaths.get(idx), sz, segs));
+                        }
                     }
-                }
-                if (selectedCtrl == controls.get(0) && controls.size() > 1) {
-                    selectedCtrl = controls.get(controls.size() - 1);
+                } catch (Exception ignored) {
                 }
             }
-        }
-        if (wantExefs && wantRomfs && selectedCtrl != null && selectedCtrl.romfs != null) {
-            ProgramNca ctrlNca = selectedCtrl;
-            try {
-                NcaSec cSec = ctrlNca.romfs;
-                byte[] cHdr = readSecSlice(resolver, ctrlNca, cSec, cSec.ivfcRelOffset, 0x50, -1);
-                long cDirOff = readU64LE(cHdr, 0x18);
-                long cDirSz = readU64LE(cHdr, 0x20);
-                long cFileOff = readU64LE(cHdr, 0x38);
-                long cFileSz = readU64LE(cHdr, 0x40);
-                long cDataOff = readU64LE(cHdr, 0x48);
-                byte[] cDirTbl = readSecSlice(resolver, ctrlNca, cSec, cSec.ivfcRelOffset + cDirOff, (int) cDirSz, -1);
-                byte[] cFileTbl = readSecSlice(resolver, ctrlNca, cSec, cSec.ivfcRelOffset + cFileOff, (int) cFileSz, -1);
-
-                List<String> cPaths = new ArrayList<>();
-                List<Long> cOffs = new ArrayList<>();
-                List<Long> cSizes = new ArrayList<>();
-                walkRomfsDirTyped(cDirTbl, cFileTbl, 0, "", cDataOff, cPaths, cOffs, cSizes);
-
-                for (int idx = 0; idx < cPaths.size(); idx++) {
-                    long sz = cSizes.get(idx);
-                    List<SegmentSpec> segs = new ArrayList<>();
-                    if (sz > 0) {
-                        segs.add(new SegmentSpec(
-                            ctrlNca.uri,
-                            ctrlNca.ncaStart,
-                            cSec.encType == 1 ? null : ctrlNca.rawCtrKey,
-                            cSec.upperNonce8,
-                            -1,
-                            cSec.startOffset + cSec.ivfcRelOffset + cOffs.get(idx),
-                            sz
-                        ));
-                    }
-                    planned.add(new PlannedFile("control/" + cPaths.get(idx), sz, segs));
-                }
-            } catch (Exception ignored) {
             }
+        } finally {
+            for (Closeable mc : metaCloseables) {
+                try { mc.close(); } catch (Exception ignored) {}
+            }
+            metaCache.clear();
         }
 
         if (planned.isEmpty()) {
             throw new IllegalArgumentException(
-                !wantExefs
+                wantNca
+                    ? "Nenhum arquivo encontrado dentro dos pacotes selecionados."
+                    : !wantExefs
                     ? "Nenhuma partição RomFS encontrada nos arquivos selecionados."
                     : !wantRomfs
                         ? "Nenhuma partição ExeFS encontrada nos arquivos selecionados."
@@ -1815,33 +1981,29 @@ public final class FinalRomSwitchEngine {
         final long denom = Math.max(1L, totalOutBytes);
         final long totalWork = Math.max(1L, totalOutBytes + (long) totalFiles * FILE_WORK_EQUIV_BYTES);
 
-        // 3. Extract directly into real source folder <sourceDir>/<folderStem>/ (8 MiB coalesced slabs + LPT 4-core P-core workers)
+        // 4. Extract directly into <sourceDir>/<folderStem>/ using physical-order 8 MiB slabs + Os.pread + FUSE-tuned pool
         File outDir = FinalRomNativeOutput.openWritableDirectory(ctx, uris.get(0), folderStem);
         if (outDir != null) {
             List<String> relPaths = new ArrayList<>(totalFiles);
             for (PlannedFile pf : planned) relPaths.add(pf.relPath);
             List<File> resolvedOutFiles = FinalRomNativeOutput.resolveSafeChildFilesFast(outDir, relPaths);
 
-            // Resolve direct disk Files for input URIs when All Files Access allows bypassing SAF Binder IPC
-            final Map<Uri, File> directInputFiles = new HashMap<>();
-            for (Uri u : uris) {
-                File df = FinalRomNativeOutput.resolveSourceFileOrDir(ctx, u);
-                if (df != null && df.isFile() && df.canRead()) {
-                    directInputFiles.put(u, df);
-                }
-            }
-
-            // Use up to 4 threads (matches fast P-cores on 8-core Snapdragon & halves Android FUSE/MediaProvider lock contention)
-            int threads = Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors() / 2));
+            // 3 workers saturate hardware AES-CTR while keeping Android FUSE directory/inode lock contention low
+            int threads = Math.min(3, Math.max(2, (Runtime.getRuntime().availableProcessors() + 1) / 3));
             ExecutorService pool = Executors.newFixedThreadPool(threads);
             AtomicLong doneWork = new AtomicLong(0);
             AtomicLong lastUiMs = new AtomicLong(0);
             AtomicInteger doneCount = new AtomicInteger(0);
 
             final class ChannelHandle {
+                final FileDescriptor fd;
                 final FileChannel ch;
                 final long size;
-                ChannelHandle(FileChannel ch, long size) { this.ch = ch; this.size = size; }
+                ChannelHandle(FileDescriptor fd, FileChannel ch, long size) {
+                    this.fd = fd;
+                    this.ch = ch;
+                    this.size = size;
+                }
             }
             final class SlabSlice {
                 final File outFile;
@@ -1851,8 +2013,8 @@ public final class FinalRomSwitchEngine {
             }
             final class WorkTask {
                 final long estWork;
-                final Callable<Void> body;
-                WorkTask(long estWork, Callable<Void> body) { this.estWork = estWork; this.body = body; }
+                final Runnable body;
+                WorkTask(long estWork, Runnable body) { this.estWork = estWork; this.body = body; }
             }
 
             final ThreadLocal<Map<Uri, ChannelHandle>> tlChannels = new ThreadLocal<Map<Uri, ChannelHandle>>() {
@@ -1864,70 +2026,171 @@ public final class FinalRomSwitchEngine {
             final List<Closeable> allOpenedResources = Collections.synchronizedList(new ArrayList<>());
 
             try {
-                List<WorkTask> tasks = new ArrayList<>();
-                List<File> zeroFiles = new ArrayList<>();
+                List<Integer> zeroIndices = new ArrayList<>();
+                List<Integer> smallSingleIndices = new ArrayList<>();
+                List<Integer> largeOrMultiIndices = new ArrayList<>();
 
-                int idx = 0;
-                while (idx < totalFiles) {
-                    PlannedFile pf = planned.get(idx);
-                    File outFile = resolvedOutFiles.get(idx);
-
+                for (int i = 0; i < totalFiles; i++) {
+                    PlannedFile pf = planned.get(i);
                     if (pf.size == 0 || pf.segments.isEmpty()) {
-                        zeroFiles.add(outFile);
-                        idx++;
-                        continue;
+                        zeroIndices.add(i);
+                    } else if (pf.segments.size() == 1 && pf.size <= SLAB_SMALL_FILE_MAX) {
+                        smallSingleIndices.add(i);
+                    } else {
+                        largeOrMultiIndices.add(i);
+                    }
+                }
+
+                // Sort small single-segment files strictly by physical file/NCA/generation/offset so BKTR updates
+                // never fragment 8 MiB slabs and UFS reads remain monotonically sequential.
+                Collections.sort(smallSingleIndices, (ia, ib) -> {
+                    SegmentSpec sa = planned.get(ia).segments.get(0);
+                    SegmentSpec sb = planned.get(ib).segments.get(0);
+                    int uriCmp = sa.uri.toString().compareTo(sb.uri.toString());
+                    if (uriCmp != 0) return uriCmp;
+                    int ncaCmp = Long.compare(sa.ncaStart, sb.ncaStart);
+                    if (ncaCmp != 0) return ncaCmp;
+                    int genCmp = Integer.compare(sa.generation, sb.generation);
+                    if (genCmp != 0) return genCmp;
+                    return Long.compare(sa.relInNca, sb.relInNca);
+                });
+
+                List<WorkTask> largeTasks = new ArrayList<>(largeOrMultiIndices.size());
+                for (int i : largeOrMultiIndices) {
+                    final PlannedFile fpf = planned.get(i);
+                    final File fOutFile = resolvedOutFiles.get(i);
+                    final long fileEstWork = fpf.size + FILE_WORK_EQUIV_BYTES;
+                    largeTasks.add(new WorkTask(fileEstWork, () -> {
+                        if (cancelled.get()) throw new RuntimeException("Cancelled");
+                        Map<Uri, ChannelHandle> chMap = tlChannels.get();
+                        byte[] encBuf = TL_ENC_BUF.get();
+                        byte[] decBuf = TL_DEC_BUF.get();
+                        try {
+                            FileDescriptor outFd = Os.open(
+                                fOutFile.getPath(),
+                                OsConstants.O_WRONLY | OsConstants.O_CREAT | OsConstants.O_TRUNC,
+                                0666
+                            );
+                            try {
+                                for (SegmentSpec seg : fpf.segments) {
+                                    ChannelHandle inHandle = chMap.get(seg.uri);
+                                    if (inHandle == null) {
+                                        File df = directInputFiles.get(seg.uri);
+                                        FileDescriptor fd;
+                                        FileChannel ch;
+                                        if (df != null) {
+                                            FileInputStream fis = new FileInputStream(df);
+                                            allOpenedResources.add(fis);
+                                            fd = fis.getFD();
+                                            ch = fis.getChannel();
+                                        } else {
+                                            ParcelFileDescriptor pfd = resolver.openFileDescriptor(seg.uri, "r");
+                                            if (pfd == null) throw new IOException("Null PFD for " + seg.uri);
+                                            allOpenedResources.add(pfd);
+                                            FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
+                                            allOpenedResources.add(fis);
+                                            fd = pfd.getFileDescriptor();
+                                            ch = fis.getChannel();
+                                        }
+                                        inHandle = new ChannelHandle(fd, ch, ch.size());
+                                        chMap.put(seg.uri, inHandle);
+                                    }
+                                    long pos = 0;
+                                    while (pos < seg.length) {
+                                        if (cancelled.get()) throw new RuntimeException("Cancelled");
+                                        int take = (int) Math.min(SLAB_BUF_BYTES, seg.length - pos);
+                                        int padFront = decryptNcaCtrIntoBuffer(
+                                            inHandle.fd, inHandle.ch, inHandle.size, seg.ncaStart, seg.keySpec, seg.upperNonce8,
+                                            seg.relInNca + pos, take, seg.generation, encBuf, decBuf
+                                        );
+                                        int written = 0;
+                                        while (written < take) {
+                                            int nw = Os.write(outFd, decBuf, padFront + written, take - written);
+                                            if (nw <= 0) {
+                                                throw new IOException("Short write on " + fOutFile.getPath());
+                                            }
+                                            written += nw;
+                                        }
+                                        pos += take;
+                                        long w = doneWork.addAndGet(take);
+                                        long now = System.currentTimeMillis();
+                                        long prevMs = lastUiMs.get();
+                                        if (now - prevMs >= 90 && lastUiMs.compareAndSet(prevMs, now)) {
+                                            double frac = 0.15 + 0.84 * Math.min(1.0, (double) w / totalWork);
+                                            cb.onProgress(frac, "Extraindo: " + Math.round(100.0 * w / totalWork) + "% · " + doneCount.get() + " / " + totalFiles);
+                                        }
+                                    }
+                                }
+                            } finally {
+                                try { Os.close(outFd); } catch (Exception ignored) {}
+                            }
+                            int c = doneCount.incrementAndGet();
+                            long w = doneWork.addAndGet(FILE_WORK_EQUIV_BYTES);
+                            long now = System.currentTimeMillis();
+                            long prevMs = lastUiMs.get();
+                            if (now - prevMs >= 90 && lastUiMs.compareAndSet(prevMs, now)) {
+                                double frac = 0.15 + 0.84 * Math.min(1.0, (double) w / totalWork);
+                                cb.onProgress(frac, "Extraindo: " + Math.round(100.0 * w / totalWork) + "% · " + c + " / " + totalFiles);
+                            }
+                        } catch (RuntimeException re) {
+                            throw re;
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    }));
+                }
+                // Largest files start first across threads so they finish alongside small slabs
+                Collections.sort(largeTasks, (a, b) -> Long.compare(b.estWork, a.estWork));
+
+                List<WorkTask> slabTasks = new ArrayList<>();
+                int sIdx = 0;
+                int sCount = smallSingleIndices.size();
+                while (sIdx < sCount) {
+                    int fi = smallSingleIndices.get(sIdx);
+                    SegmentSpec headSeg = planned.get(fi).segments.get(0);
+                    long slabStart = headSeg.relInNca;
+                    long slabEnd = headSeg.relInNca + headSeg.length;
+                    List<SlabSlice> slices = new ArrayList<>();
+                    slices.add(new SlabSlice(resolvedOutFiles.get(fi), 0, (int) headSeg.length));
+                    long batchPayload = headSeg.length;
+                    sIdx++;
+
+                    while (sIdx < sCount) {
+                        int nfi = smallSingleIndices.get(sIdx);
+                        SegmentSpec ns = planned.get(nfi).segments.get(0);
+                        if (!ns.uri.equals(headSeg.uri)
+                            || ns.ncaStart != headSeg.ncaStart
+                            || ns.generation != headSeg.generation
+                            || !Arrays.equals(ns.rawKey16, headSeg.rawKey16)
+                            || !Arrays.equals(ns.upperNonce8, headSeg.upperNonce8)) {
+                            break;
+                        }
+                        if (ns.relInNca < slabEnd || (ns.relInNca - slabEnd) > SLAB_MAX_GAP) break;
+                        long candidateEnd = ns.relInNca + ns.length;
+                        if (candidateEnd - slabStart > SLAB_BUF_BYTES) break;
+
+                        slices.add(new SlabSlice(resolvedOutFiles.get(nfi), (int) (ns.relInNca - slabStart), (int) ns.length));
+                        slabEnd = candidateEnd;
+                        batchPayload += ns.length;
+                        sIdx++;
                     }
 
-                    // Coalesce contiguous small files in the same NCA into one 8 MiB read+decrypt slab
-                    if (pf.segments.size() == 1 && pf.size <= SLAB_SMALL_FILE_MAX) {
-                        SegmentSpec headSeg = pf.segments.get(0);
-                        long slabStart = headSeg.relInNca;
-                        long slabEnd = headSeg.relInNca + headSeg.length;
-                        List<SlabSlice> slices = new ArrayList<>();
-                        slices.add(new SlabSlice(outFile, 0, (int) headSeg.length));
-                        long batchPayload = headSeg.length;
-                        idx++;
-
-                        while (idx < totalFiles) {
-                            PlannedFile npf = planned.get(idx);
-                            File nOut = resolvedOutFiles.get(idx);
-                            if (npf.size == 0 || npf.segments.isEmpty()) {
-                                zeroFiles.add(nOut);
-                                idx++;
-                                continue;
-                            }
-                            if (npf.segments.size() != 1 || npf.size > SLAB_SMALL_FILE_MAX) break;
-                            SegmentSpec ns = npf.segments.get(0);
-                            if (!ns.uri.equals(headSeg.uri)
-                                || ns.ncaStart != headSeg.ncaStart
-                                || ns.generation != headSeg.generation
-                                || !Arrays.equals(ns.rawKey16, headSeg.rawKey16)
-                                || !Arrays.equals(ns.upperNonce8, headSeg.upperNonce8)) {
-                                break;
-                            }
-                            if (ns.relInNca < slabEnd || (ns.relInNca - slabEnd) > SLAB_MAX_GAP) break;
-                            long candidateEnd = ns.relInNca + ns.length;
-                            if (candidateEnd - slabStart > SLAB_BUF_BYTES) break;
-
-                            slices.add(new SlabSlice(nOut, (int) (ns.relInNca - slabStart), (int) ns.length));
-                            slabEnd = candidateEnd;
-                            batchPayload += ns.length;
-                            idx++;
-                        }
-
-                        final long finalSlabStart = slabStart;
-                        final int finalSlabLen = (int) (slabEnd - slabStart);
-                        final long slabEstWork = batchPayload + (long) slices.size() * FILE_WORK_EQUIV_BYTES;
-                        tasks.add(new WorkTask(slabEstWork, () -> {
-                            if (cancelled.get()) throw new RuntimeException("Cancelled");
-                            Map<Uri, ChannelHandle> chMap = tlChannels.get();
+                    final long finalSlabStart = slabStart;
+                    final int finalSlabLen = (int) (slabEnd - slabStart);
+                    final long slabEstWork = batchPayload + (long) slices.size() * FILE_WORK_EQUIV_BYTES;
+                    slabTasks.add(new WorkTask(slabEstWork, () -> {
+                        if (cancelled.get()) throw new RuntimeException("Cancelled");
+                        Map<Uri, ChannelHandle> chMap = tlChannels.get();
+                        try {
                             ChannelHandle inHandle = chMap.get(headSeg.uri);
                             if (inHandle == null) {
                                 File df = directInputFiles.get(headSeg.uri);
+                                FileDescriptor fd;
                                 FileChannel ch;
                                 if (df != null) {
                                     FileInputStream fis = new FileInputStream(df);
                                     allOpenedResources.add(fis);
+                                    fd = fis.getFD();
                                     ch = fis.getChannel();
                                 } else {
                                     ParcelFileDescriptor pfd = resolver.openFileDescriptor(headSeg.uri, "r");
@@ -1935,16 +2198,17 @@ public final class FinalRomSwitchEngine {
                                     allOpenedResources.add(pfd);
                                     FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
                                     allOpenedResources.add(fis);
+                                    fd = pfd.getFileDescriptor();
                                     ch = fis.getChannel();
                                 }
-                                inHandle = new ChannelHandle(ch, ch.size());
+                                inHandle = new ChannelHandle(fd, ch, ch.size());
                                 chMap.put(headSeg.uri, inHandle);
                             }
 
                             byte[] encBuf = TL_ENC_BUF.get();
                             byte[] decBuf = TL_DEC_BUF.get();
                             int padFront = decryptNcaCtrIntoBuffer(
-                                inHandle.ch, inHandle.size, headSeg.ncaStart, headSeg.keySpec, headSeg.upperNonce8,
+                                inHandle.fd, inHandle.ch, inHandle.size, headSeg.ncaStart, headSeg.keySpec, headSeg.upperNonce8,
                                 finalSlabStart, finalSlabLen, headSeg.generation, encBuf, decBuf
                             );
 
@@ -1962,125 +2226,66 @@ public final class FinalRomSwitchEngine {
                                 double frac = 0.15 + 0.84 * Math.min(1.0, (double) w / totalWork);
                                 cb.onProgress(frac, "Extraindo: " + Math.round(100.0 * w / totalWork) + "% · " + c + " / " + totalFiles);
                             }
-                            return null;
-                        }));
-                        continue;
-                    }
-
-                    // Medium & Large files (>2 MiB) or multi-segment BKTR files written sequentially end-to-end (no pwrite contention/zero-fill)
-                    final PlannedFile fpf = pf;
-                    final File fOutFile = outFile;
-                    final long fileEstWork = pf.size + FILE_WORK_EQUIV_BYTES;
-                    tasks.add(new WorkTask(fileEstWork, () -> {
-                        if (cancelled.get()) throw new RuntimeException("Cancelled");
-                        Map<Uri, ChannelHandle> chMap = tlChannels.get();
-                        byte[] encBuf = TL_ENC_BUF.get();
-                        byte[] decBuf = TL_DEC_BUF.get();
-                        FileDescriptor outFd = Os.open(
-                            fOutFile.getPath(),
-                            OsConstants.O_WRONLY | OsConstants.O_CREAT | OsConstants.O_TRUNC,
-                            0666
-                        );
-                        try {
-                            for (SegmentSpec seg : fpf.segments) {
-                                ChannelHandle inHandle = chMap.get(seg.uri);
-                                if (inHandle == null) {
-                                    File df = directInputFiles.get(seg.uri);
-                                    FileChannel ch;
-                                    if (df != null) {
-                                        FileInputStream fis = new FileInputStream(df);
-                                        allOpenedResources.add(fis);
-                                        ch = fis.getChannel();
-                                    } else {
-                                        ParcelFileDescriptor pfd = resolver.openFileDescriptor(seg.uri, "r");
-                                        if (pfd == null) throw new IOException("Null PFD for " + seg.uri);
-                                        allOpenedResources.add(pfd);
-                                        FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
-                                        allOpenedResources.add(fis);
-                                        ch = fis.getChannel();
-                                    }
-                                    inHandle = new ChannelHandle(ch, ch.size());
-                                    chMap.put(seg.uri, inHandle);
-                                }
-                                long pos = 0;
-                                while (pos < seg.length) {
-                                    if (cancelled.get()) throw new RuntimeException("Cancelled");
-                                    int take = (int) Math.min(SLAB_BUF_BYTES, seg.length - pos);
-                                    int padFront = decryptNcaCtrIntoBuffer(
-                                        inHandle.ch, inHandle.size, seg.ncaStart, seg.keySpec, seg.upperNonce8,
-                                        seg.relInNca + pos, take, seg.generation, encBuf, decBuf
-                                    );
-                                    int written = 0;
-                                    while (written < take) {
-                                        int nw = Os.write(outFd, decBuf, padFront + written, take - written);
-                                        if (nw <= 0) {
-                                            throw new IOException("Short write on " + fOutFile.getPath());
-                                        }
-                                        written += nw;
-                                    }
-                                    pos += take;
-                                    long w = doneWork.addAndGet(take);
-                                    long now = System.currentTimeMillis();
-                                    long prevMs = lastUiMs.get();
-                                    if (now - prevMs >= 90 && lastUiMs.compareAndSet(prevMs, now)) {
-                                        double frac = 0.15 + 0.84 * Math.min(1.0, (double) w / totalWork);
-                                        cb.onProgress(frac, "Extraindo: " + Math.round(100.0 * w / totalWork) + "% · " + doneCount.get() + " / " + totalFiles);
-                                    }
-                                }
-                            }
-                        } finally {
-                            try {
-                                Os.close(outFd);
-                            } catch (Exception ignored) {
-                            }
+                        } catch (RuntimeException re) {
+                            throw re;
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
                         }
-                        int c = doneCount.incrementAndGet();
-                        long w = doneWork.addAndGet(FILE_WORK_EQUIV_BYTES);
-                        long now = System.currentTimeMillis();
-                        long prevMs = lastUiMs.get();
-                        if (now - prevMs >= 90 && lastUiMs.compareAndSet(prevMs, now)) {
-                            double frac = 0.15 + 0.84 * Math.min(1.0, (double) w / totalWork);
-                            cb.onProgress(frac, "Extraindo: " + Math.round(100.0 * w / totalWork) + "% · " + c + " / " + totalFiles);
-                        }
-                        return null;
                     }));
-                    idx++;
                 }
 
-                // Batch zero-byte file creations cleanly across worker threads
-                if (!zeroFiles.isEmpty()) {
+                List<WorkTask> orderedTasks = new ArrayList<>(largeTasks.size() + slabTasks.size() + 8);
+                orderedTasks.addAll(largeTasks);
+                orderedTasks.addAll(slabTasks);
+
+                if (!zeroIndices.isEmpty()) {
                     final int batch = 64;
-                    for (int z = 0; z < zeroFiles.size(); z += batch) {
-                        final List<File> sub = zeroFiles.subList(z, Math.min(zeroFiles.size(), z + batch));
+                    for (int z = 0; z < zeroIndices.size(); z += batch) {
+                        final int zEnd = Math.min(zeroIndices.size(), z + batch);
+                        final List<File> sub = new ArrayList<>(zEnd - z);
+                        for (int k = z; k < zEnd; k++) {
+                            sub.add(resolvedOutFiles.get(zeroIndices.get(k)));
+                        }
                         final long zWork = (long) sub.size() * FILE_WORK_EQUIV_BYTES;
-                        tasks.add(new WorkTask(zWork, () -> {
-                            for (File zf : sub) {
-                                if (cancelled.get()) throw new RuntimeException("Cancelled");
-                                writeDirectFileFast(zf.getPath(), null, 0, 0);
+                        orderedTasks.add(new WorkTask(zWork, () -> {
+                            try {
+                                for (File zf : sub) {
+                                    if (cancelled.get()) throw new RuntimeException("Cancelled");
+                                    writeDirectFileFast(zf.getPath(), null, 0, 0);
+                                }
+                                int c = doneCount.addAndGet(sub.size());
+                                long w = doneWork.addAndGet(zWork);
+                                long now = System.currentTimeMillis();
+                                long prevMs = lastUiMs.get();
+                                if (now - prevMs >= 90 && lastUiMs.compareAndSet(prevMs, now)) {
+                                    double frac = 0.15 + 0.84 * Math.min(1.0, (double) w / totalWork);
+                                    cb.onProgress(frac, "Extraindo: " + Math.round(100.0 * w / totalWork) + "% · " + c + " / " + totalFiles);
+                                }
+                            } catch (RuntimeException re) {
+                                throw re;
+                            } catch (Exception e) {
+                                throw new RuntimeException(e);
                             }
-                            int c = doneCount.addAndGet(sub.size());
-                            long w = doneWork.addAndGet(zWork);
-                            long now = System.currentTimeMillis();
-                            long prevMs = lastUiMs.get();
-                            if (now - prevMs >= 90 && lastUiMs.compareAndSet(prevMs, now)) {
-                                double frac = 0.15 + 0.84 * Math.min(1.0, (double) w / totalWork);
-                                cb.onProgress(frac, "Extraindo: " + Math.round(100.0 * w / totalWork) + "% · " + c + " / " + totalFiles);
-                            }
-                            return null;
                         }));
                     }
                 }
 
-                // Longest-Work-First scheduling so large files stream concurrently with small slabs and workers finish together
-                Collections.sort(tasks, (a, b) -> Long.compare(b.estWork, a.estWork));
-
-                List<Future<Void>> futures = new ArrayList<>(tasks.size());
-                for (WorkTask wt : tasks) {
-                    futures.add(pool.submit(wt.body));
+                final AtomicInteger nextTaskIdx = new AtomicInteger(0);
+                final int totalTaskCount = orderedTasks.size();
+                List<Future<?>> workerFutures = new ArrayList<>(threads);
+                for (int t = 0; t < threads; t++) {
+                    workerFutures.add(pool.submit(() -> {
+                        while (true) {
+                            if (cancelled.get()) throw new RuntimeException("Cancelled");
+                            int wi = nextTaskIdx.getAndIncrement();
+                            if (wi >= totalTaskCount) break;
+                            orderedTasks.get(wi).body.run();
+                        }
+                    }));
                 }
 
                 try {
-                    for (Future<Void> f : futures) f.get();
+                    for (Future<?> f : workerFutures) f.get();
                 } finally {
                     for (Closeable resClose : allOpenedResources) {
                         try { resClose.close(); } catch (Exception ignored) {}
@@ -2092,12 +2297,18 @@ public final class FinalRomSwitchEngine {
 
             FinalRomNativeOutput.scanFileOrDirectory(ctx, outDir);
             cb.onProgress(1.0, "Concluído!");
-            return new JSONObject()
+            JSONObject res = new JSONObject()
                 .put("savedPath", FinalRomNativeOutput.formatReadablePath(outDir) + "/")
                 .put("outputName", outDir.getName())
                 .put("entryCount", totalFiles)
-                .put("appliedUpdate", updateNca != null)
-                .toString();
+                .put("appliedUpdate", updateNca != null);
+            if (updateNca != null && bestUpdVer > 0) {
+                res.put("updateVersion", bestUpdVer);
+            }
+            if (!displayVersion.isEmpty()) {
+                res.put("displayVersion", displayVersion);
+            }
+            return res.toString();
         }
 
         // Single-pass ZIP fallback if direct folder write isn't permitted
@@ -2109,6 +2320,7 @@ public final class FinalRomSwitchEngine {
             byte[] encBuf = TL_ENC_BUF.get();
             byte[] decBuf = TL_DEC_BUF.get();
             long doneBytes = 0;
+            Map<Uri, FileDescriptor> zipInFds = new HashMap<>();
             Map<Uri, FileChannel> zipInChannels = new HashMap<>();
             Map<Uri, Long> zipInSizes = new HashMap<>();
             List<Closeable> zipInCloseables = new ArrayList<>();
@@ -2122,6 +2334,7 @@ public final class FinalRomSwitchEngine {
                     zos.putNextEntry(ze);
                     for (SegmentSpec seg : pf.segments) {
                         FileChannel inCh = zipInChannels.get(seg.uri);
+                        FileDescriptor inFd = zipInFds.get(seg.uri);
                         Long inSz = zipInSizes.get(seg.uri);
                         if (inCh == null) {
                             ParcelFileDescriptor pfd = resolver.openFileDescriptor(seg.uri, "r");
@@ -2129,8 +2342,10 @@ public final class FinalRomSwitchEngine {
                             zipInCloseables.add(pfd);
                             FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
                             zipInCloseables.add(fis);
+                            inFd = pfd.getFileDescriptor();
                             inCh = fis.getChannel();
                             inSz = inCh.size();
+                            zipInFds.put(seg.uri, inFd);
                             zipInChannels.put(seg.uri, inCh);
                             zipInSizes.put(seg.uri, inSz);
                         }
@@ -2138,7 +2353,7 @@ public final class FinalRomSwitchEngine {
                         while (pos < seg.length) {
                             int take = (int) Math.min(SLAB_BUF_BYTES, seg.length - pos);
                             int padFront = decryptNcaCtrIntoBuffer(
-                                inCh, inSz, seg.ncaStart, seg.keySpec, seg.upperNonce8,
+                                inFd, inCh, inSz, seg.ncaStart, seg.keySpec, seg.upperNonce8,
                                 seg.relInNca + pos, take, seg.generation, encBuf, decBuf
                             );
                             zos.write(decBuf, padFront, take);
@@ -2160,17 +2375,26 @@ public final class FinalRomSwitchEngine {
             zos.flush();
             bos.flush();
             cb.onProgress(1.0, "Concluído!");
-            return new JSONObject()
+            JSONObject res = new JSONObject()
                 .put("savedPath", zipOut.commit())
                 .put("outputName", zipOut.getFilename())
                 .put("entryCount", totalFiles)
-                .put("appliedUpdate", updateNca != null)
-                .toString();
+                .put("appliedUpdate", updateNca != null);
+            if (updateNca != null && bestUpdVer > 0) {
+                res.put("updateVersion", bestUpdVer);
+            }
+            if (!displayVersion.isEmpty()) {
+                res.put("displayVersion", displayVersion);
+            }
+            return res.toString();
         }
     }
 
     private static byte[] readRomfsVirtualRange(
         ContentResolver res,
+        Map<Uri, File> directInputFiles,
+        Map<Uri, CachedReadHandle> cache,
+        List<Closeable> opened,
         long romfsOff,
         int len,
         ProgramNca baseNca,
@@ -2184,13 +2408,10 @@ public final class FinalRomSwitchEngine {
         List<SegmentSpec> segs = resolveRomfsSegments(romfsOff, len, baseNca, updateNca, indStarts, indBuckets, ctrStarts, ctrBuckets);
         int pos = 0;
         for (SegmentSpec seg : segs) {
-            try (ParcelFileDescriptor pfd = res.openFileDescriptor(seg.uri, "r");
-                 FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
-                 FileChannel ch = fis.getChannel()) {
-                byte[] dec = decryptNcaCtrRange(ch, seg.ncaStart, seg.rawKey16, seg.upperNonce8, seg.relInNca, (int) seg.length, seg.generation);
-                System.arraycopy(dec, 0, out, pos, Math.min(dec.length, len - pos));
-                pos += dec.length;
-            }
+            CachedReadHandle h = openReadHandle(res, directInputFiles, cache, opened, seg.uri);
+            byte[] dec = decryptNcaCtrRangeCached(h.fd, h.ch, h.size, seg.ncaStart, seg.rawKey16, seg.upperNonce8, seg.relInNca, (int) seg.length, seg.generation);
+            System.arraycopy(dec, 0, out, pos, Math.min(dec.length, len - pos));
+            pos += dec.length;
         }
         return out;
     }

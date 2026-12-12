@@ -7,7 +7,14 @@ import {
   readPfs0Entries,
   splitSwitchPackage,
 } from './switchTools';
-import { decryptNcaHeader, encryptNca3Header, sha256Bytes } from './switchCrypto';
+import {
+  aes128EncryptBlock,
+  decryptNcaHeader,
+  encryptNca3Header,
+  importAesCtrKey,
+  makeNcaCtrIv,
+  sha256Bytes,
+} from './switchCrypto';
 
 function makeFile(relPath: string, data: Uint8Array): File {
   const parts = relPath.split('/');
@@ -651,5 +658,298 @@ test('extractSwitchExeFsRomFsZip applies non-BKTR full-RomFS Update instead of f
   assert.deepEqual(zipMap.get('GameBase/romfs/data.bin'), updRom);
   assert.equal(zipMap.get('GameBase/romfs/patch_extra.bin')?.length, 8192);
 });
+
+test('extractSwitchExeFsRomFsZip patches BKTR Update (Indirect + AesCtrEx gen) over Base and reports displayVersion', async () => {
+  const headerKeyHex = '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
+  const kaekHex = '112233445566778899aabbccddeeff00';
+  const prodKeysText = `header_key = ${headerKeyHex}\nkey_area_key_application_00 = ${kaekHex}\n`;
+  const headerKey = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) headerKey[i] = parseInt(headerKeyHex.slice(i * 2, i * 2 + 2), 16);
+  const kaek = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) kaek[i] = parseInt(kaekHex.slice(i * 2, i * 2 + 2), 16);
+
+  const baseTid = 0x01009bf0072d4000n;
+  const updTid = 0x01009bf0072d4800n;
+
+  const baseExe = deterministicBytes(512, 101);
+  const baseKeep = deterministicBytes(1024, 202);
+  const basePatch = deterministicBytes(4096, 303);
+  const basePack = await packFolderToNsp(
+    [
+      makeFile('Base_folder/exefs/main.npdm', makeNpdm(baseTid)),
+      makeFile('Base_folder/exefs/main', baseExe),
+      makeFile('Base_folder/romfs/keep.bin', baseKeep),
+      makeFile('Base_folder/romfs/patch.bin', basePatch),
+    ],
+    'Base_folder',
+    undefined,
+    undefined,
+    prodKeysText,
+  );
+
+  // Locate Base RomFS section and patch.bin virtual offset inside Base RomFS
+  const basePfs0 = parsePfs0FromBytes(new Uint8Array(await basePack.outputBlob.arrayBuffer()));
+  let baseProgBytes: Uint8Array | null = null;
+  let basePlainHdr: Uint8Array | null = null;
+  for (const e of basePfs0) {
+    if (!e.name.endsWith('.nca')) continue;
+    const h = decryptNcaHeader(e.data.subarray(0, 0xc00), headerKey);
+    if (h[0x205] === 0) {
+      baseProgBytes = e.data;
+      basePlainHdr = h;
+      break;
+    }
+  }
+  assert.ok(baseProgBytes && basePlainHdr);
+  const bHd = new DataView(basePlainHdr.buffer, basePlainHdr.byteOffset, basePlainHdr.byteLength);
+  const baseSec1Start = bHd.getUint32(0x250, true) * 0x200;
+  const baseNumLevels = bHd.getUint32(0x614, true);
+  const baseDataIdx = Math.max(0, Math.min(5, baseNumLevels - 2));
+  const baseIvfcRelOff = Number(bHd.getBigUint64(0x600 + 0x18 + baseDataIdx * 0x18, true));
+  const baseRomfs = baseProgBytes.subarray(baseSec1Start + baseIvfcRelOff);
+  const rDv = new DataView(baseRomfs.buffer, baseRomfs.byteOffset, baseRomfs.byteLength);
+  const fOffTbl = Number(rDv.getBigUint64(0x38, true));
+  const fSzTbl = Number(rDv.getBigUint64(0x40, true));
+  const rDataStart = Number(rDv.getBigUint64(0x48, true));
+  const fTbl = baseRomfs.subarray(fOffTbl, fOffTbl + fSzTbl);
+  const fDv = new DataView(fTbl.buffer, fTbl.byteOffset, fTbl.byteLength);
+  const utf8Dec = new TextDecoder('utf-8');
+  let patchRelInBaseRomfs = -1;
+  for (let off = 0; off + 0x20 <= fTbl.length; ) {
+    const fNext = fDv.getUint32(off + 0x04, true);
+    const fDataOff = Number(fDv.getBigUint64(off + 0x08, true));
+    const fNameSz = fDv.getUint32(off + 0x1c, true);
+    const name = utf8Dec.decode(fTbl.subarray(off + 0x20, off + 0x20 + fNameSz));
+    if (name === 'patch.bin') {
+      patchRelInBaseRomfs = rDataStart + fDataOff;
+      break;
+    }
+    if (fNext === 0xffffffff) break;
+    off = fNext;
+  }
+  assert.ok(patchRelInBaseRomfs > 0);
+
+  // Build BKTR Update Program NCA with encrypted KeyArea + AES-CTR ExeFS + AES-CTREx RomFS (gen=5)
+  const rawCtrKey = deterministicBytes(16, 404);
+  const ctrCryptoKey = await importAesCtrKey(rawCtrKey);
+  const encKeyArea2 = aes128EncryptBlock(kaek, rawCtrKey);
+  const aesCtrEncryptAt = async (nonce: Uint8Array, ncaOff: number, plain: Uint8Array, gen?: number) => {
+    const iv = makeNcaCtrIv(nonce, ncaOff, gen);
+    return new Uint8Array(
+      await crypto.subtle.encrypt(
+        { name: 'AES-CTR', counter: iv, length: 128 },
+        ctrCryptoKey,
+        plain.slice().buffer,
+      ),
+    );
+  };
+
+  const updExe = deterministicBytes(640, 505);
+  const updExePfs0 = buildRawPfs0Bytes([
+    { name: 'main.npdm', data: makeNpdm(updTid) },
+    { name: 'main', data: updExe },
+  ]);
+  const sec0Start = 0xc00;
+  const sec0PfsOff = 0x200;
+  const sec0Size = Math.ceil((sec0PfsOff + updExePfs0.length) / 0x200) * 0x200;
+  const sec1Start = sec0Start + sec0Size;
+
+  const updIvfcRel = 0x10000;
+  const indOff = 0x200;
+  const indSize = 0x8000;
+  const ctrExOff = 0x8200;
+  const ctrExSize = 0x8000;
+  const patchSecRel = 0x20000;
+  const updPatch = deterministicBytes(4096, 606);
+  const sec1Size = patchSecRel + updPatch.length;
+  const updNcaSize = sec1Start + sec1Size;
+
+  const exeNonce = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  const romNonce = new Uint8Array([9, 10, 11, 12, 13, 14, 15, 16]);
+
+  const indTable = new Uint8Array(indSize);
+  const indDv = new DataView(indTable.buffer);
+  indDv.setUint32(0x04, 1, true);
+  indDv.setBigUint64(0x10, BigInt(updIvfcRel), true);
+  indDv.setUint32(0x4004, 3, true);
+  // Entry 0: Base
+  indDv.setBigUint64(0x4010, BigInt(updIvfcRel), true);
+  indDv.setBigUint64(0x4018, BigInt(baseIvfcRelOff), true);
+  indDv.setUint32(0x4020, 0, true);
+  // Entry 1: Patched slice -> Update BKTR section (secRel = 0x20000)
+  indDv.setBigUint64(0x4024, BigInt(updIvfcRel + patchRelInBaseRomfs), true);
+  indDv.setBigUint64(0x402c, BigInt(patchSecRel), true);
+  indDv.setUint32(0x4034, 1, true);
+  // Entry 2: Rest back to Base
+  indDv.setBigUint64(0x4038, BigInt(updIvfcRel + patchRelInBaseRomfs + 4096), true);
+  indDv.setBigUint64(0x4040, BigInt(baseIvfcRelOff + patchRelInBaseRomfs + 4096), true);
+  indDv.setUint32(0x4048, 0, true);
+
+  const ctrExTable = new Uint8Array(ctrExSize);
+  const ctrDv = new DataView(ctrExTable.buffer);
+  ctrDv.setUint32(0x04, 1, true);
+  ctrDv.setBigUint64(0x10, 0n, true);
+  ctrDv.setUint32(0x4004, 1, true);
+  ctrDv.setBigUint64(0x4010, BigInt(patchSecRel), true);
+  ctrDv.setUint32(0x401c, 5, true); // generation = 5
+
+  const updHdr = new Uint8Array(0xc00);
+  updHdr[0x200] = 0x4e; updHdr[0x201] = 0x43; updHdr[0x202] = 0x41; updHdr[0x203] = 0x33;
+  updHdr[0x205] = 0; // Program
+  updHdr[0x206] = 1; // MasterKey0
+  const uhDv = new DataView(updHdr.buffer);
+  uhDv.setBigUint64(0x208, BigInt(updNcaSize), true);
+  uhDv.setBigUint64(0x210, updTid, true);
+  updHdr.set(encKeyArea2, 0x320);
+  // Section 0 entry
+  uhDv.setUint32(0x240, sec0Start / 0x200, true);
+  uhDv.setUint32(0x244, sec1Start / 0x200, true);
+  uhDv.setUint32(0x248, 1, true);
+  // Section 1 entry
+  uhDv.setUint32(0x250, sec1Start / 0x200, true);
+  uhDv.setUint32(0x254, updNcaSize / 0x200, true);
+  uhDv.setUint32(0x258, 1, true);
+
+  // FS Header 0: ExeFS AES-CTR
+  updHdr[0x402] = 1; updHdr[0x403] = 2; updHdr[0x404] = 3; // AES-CTR
+  uhDv.setBigUint64(0x440, BigInt(sec0PfsOff), true);
+  uhDv.setBigUint64(0x448, BigInt(updExePfs0.length), true);
+  updHdr.set(exeNonce, 0x540);
+
+  // FS Header 1: RomFS BKTR (encType = 4)
+  updHdr[0x602] = 0; updHdr[0x603] = 3; updHdr[0x604] = 4; // BKTR
+  uhDv.setUint32(0x614, 6, true);
+  uhDv.setBigUint64(0x618 + 4 * 0x18, BigInt(updIvfcRel), true);
+  uhDv.setBigUint64(0x700, BigInt(indOff), true);
+  uhDv.setBigUint64(0x708, BigInt(indSize), true);
+  uhDv.setBigUint64(0x720, BigInt(ctrExOff), true);
+  uhDv.setBigUint64(0x728, BigInt(ctrExSize), true);
+  updHdr.set(romNonce, 0x740);
+
+  const updProgNca = new Uint8Array(updNcaSize);
+  updProgNca.set(encryptNca3Header(updHdr, headerKey), 0);
+  updProgNca.set(await aesCtrEncryptAt(exeNonce, sec0Start + sec0PfsOff, updExePfs0), sec0Start + sec0PfsOff);
+  updProgNca.set(await aesCtrEncryptAt(romNonce, sec1Start + indOff, indTable), sec1Start + indOff);
+  updProgNca.set(await aesCtrEncryptAt(romNonce, sec1Start + ctrExOff, ctrExTable), sec1Start + ctrExOff);
+  updProgNca.set(await aesCtrEncryptAt(romNonce, sec1Start + patchSecRel, updPatch, 5), sec1Start + patchSecRel);
+
+  // Build Update Control NCA with control.nacp DisplayVersion = "1.3.0"
+  const updNacp = new Uint8Array(0x4000);
+  updNacp.set(new TextEncoder().encode('Captain Toad'), 0);
+  updNacp.set(new TextEncoder().encode('1.3.0'), 0x3060);
+  const ctrlPack = await packFolderToNsp(
+    [makeFile('Ctrl_folder/romfs/dummy.bin', deterministicBytes(16, 7)), makeFile('Ctrl_folder/control/control.nacp', updNacp)],
+    'Ctrl_folder',
+    undefined,
+    undefined,
+    prodKeysText,
+  );
+  const ctrlEntries = parsePfs0FromBytes(new Uint8Array(await ctrlPack.outputBlob.arrayBuffer()));
+  let updCtrlNca: Uint8Array | null = null;
+  for (const e of ctrlEntries) {
+    if (!e.name.endsWith('.nca')) continue;
+    const h = decryptNcaHeader(e.data.subarray(0, 0xc00), headerKey);
+    if (h[0x205] === 2) {
+      updCtrlNca = e.data;
+      break;
+    }
+  }
+  assert.ok(updCtrlNca);
+
+  // Build Update .cnmt.nca (v393216, metaType=0x81) referencing Program (recType=1) and Control (recType=3)
+  const updProgCid = 'aaaa1111222233334444555566667777';
+  const updCtrlCid = 'bbbb1111222233334444555566667777';
+  const updCnmtNca = buildMinimalCnmtNca(updTid, 393216, 0x81, [updProgCid, updCtrlCid]);
+  // Patch recTypes (rec0 -> 1, rec1 -> 3) in unencrypted CNMT inside Meta NCA and re-encrypt Meta header
+  const cnmtPfs0Off = 0xe00;
+  const cnmtEntryTbl = cnmtPfs0Off + 0x10;
+  const cnmtStrTbl = cnmtEntryTbl + 0x18;
+  const cnmtDataRel = new DataView(updCnmtNca.buffer).getUint32(cnmtPfs0Off + 0x08, true);
+  const cnmtOff = cnmtStrTbl + cnmtDataRel;
+  updCnmtNca[cnmtOff + 0x30 + 0x36] = 1; // Program
+  updCnmtNca[cnmtOff + 0x30 + 0x38 + 0x36] = 3; // Control
+  updCnmtNca.set(encryptNca3Header(updCnmtNca.subarray(0, 0xc00), headerKey), 0);
+
+  const updNspBytes = buildRawPfs0Bytes([
+    { name: `${updProgCid}.nca`, data: updProgNca },
+    { name: `${updCtrlCid}.nca`, data: updCtrlNca },
+    { name: 'cccc1111222233334444555566667777.cnmt.nca', data: updCnmtNca },
+  ]);
+
+  const baseFile = new File([basePack.outputBlob], 'GameBase.nsp', { type: 'application/octet-stream' });
+  const updFile = new File([updNspBytes], 'GameUpdateBKTR.nsp', { type: 'application/octet-stream' });
+
+  const fullOut = await extractSwitchExeFsRomFsZip([baseFile, updFile], prodKeysText, undefined, undefined, 'both');
+  assert.equal(fullOut.appliedUpdate, true);
+  assert.equal(fullOut.updateVersion, 393216);
+  assert.equal(fullOut.displayVersion, '1.3.0');
+  const fullZip = parseStoreZip(new Uint8Array(await fullOut.outputBlob.arrayBuffer()));
+  assert.deepEqual(fullZip.get('GameBase/exefs/main'), updExe);
+  assert.deepEqual(fullZip.get('GameBase/romfs/keep.bin'), baseKeep);
+  assert.deepEqual(fullZip.get('GameBase/romfs/patch.bin'), updPatch);
+
+  // Even when extracting romfs-only, displayVersion and updateVersion must still be reported
+  const romfsOnly = await extractSwitchExeFsRomFsZip([baseFile, updFile], prodKeysText, undefined, undefined, 'romfs');
+  assert.equal(romfsOnly.appliedUpdate, true);
+  assert.equal(romfsOnly.updateVersion, 393216);
+  assert.equal(romfsOnly.displayVersion, '1.3.0');
+  const romfsZip = parseStoreZip(new Uint8Array(await romfsOnly.outputBlob.arrayBuffer()));
+  assert.equal(romfsZip.has('GameBase/exefs/main'), false);
+  assert.deepEqual(romfsZip.get('GameBase/romfs/patch.bin'), updPatch);
+});
+
+test('extractSwitchExeFsRomFsZip target=nca keeps Base, Update, and DLC NCAs reversible through Folder -> NSP -> Split', async () => {
+  const headerKeyHex = '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
+  const prodKeysText = `header_key = ${headerKeyHex}\n`;
+  const headerKey = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) headerKey[i] = parseInt(headerKeyHex.slice(i * 2, i * 2 + 2), 16);
+
+  const baseTid = 0x01007ef00011e000n;
+  const updTid = 0x01007ef00011e800n;
+  const dlcTid = 0x01007ef00011e001n;
+
+  const baseCid = '11110000000000000000000000000001';
+  const updCid = '22220000000000000000000000000002';
+  const dlcCid = '33330000000000000000000000000003';
+
+  const superNspBytes = buildRawPfs0Bytes([
+    { name: `${baseCid}.nca`, data: buildMinimalContentNca(baseTid, headerKey) },
+    { name: 'aaaa0000000000000000000000000001.cnmt.nca', data: buildMinimalCnmtNca(baseTid, 0, 0x80, [baseCid], headerKey) },
+    { name: `${updCid}.nca`, data: buildMinimalContentNca(updTid, headerKey) },
+    { name: 'bbbb0000000000000000000000000002.cnmt.nca', data: buildMinimalCnmtNca(updTid, 131072, 0x81, [updCid], headerKey) },
+    { name: `${dlcCid}.nca`, data: buildMinimalContentNca(dlcTid, headerKey) },
+    { name: 'cccc0000000000000000000000000003.cnmt.nca', data: buildMinimalCnmtNca(dlcTid, 0, 0x82, [dlcCid], headerKey) },
+  ]);
+  const mergedFile = new File([superNspBytes], 'GameMerged.nsp', { type: 'application/octet-stream' });
+
+  // Works WITHOUT prod.keys because NCA unpacking preserves exact encrypted/signed packages
+  const ncaExport = await extractSwitchExeFsRomFsZip([mergedFile], '', undefined, undefined, 'nca');
+  assert.equal(ncaExport.entryCount, 6);
+  assert.equal(ncaExport.appliedUpdate, false);
+
+  const zipMap = parseStoreZip(new Uint8Array(await ncaExport.outputBlob.arrayBuffer()));
+  assert.equal(zipMap.size, 6);
+  const folderFiles: File[] = [];
+  for (const [zipPath, bytes] of zipMap.entries()) {
+    assert.ok(zipPath.startsWith('GameMerged/'));
+    folderFiles.push(makeFile(zipPath, bytes));
+  }
+
+  // Repack Folder -> NSP in flat NCA mode
+  const repacked = await packFolderToNsp(folderFiles, 'GameMerged_folder');
+  assert.equal(repacked.mode, 'pfs0');
+  assert.equal(repacked.entryCount, 6);
+
+  // Split repacked NSP back into Base, Update, and DLC
+  const repackedFile = new File([repacked.outputBlob], repacked.outputName, { type: 'application/octet-stream' });
+  const splitBack = await splitSwitchPackage(repackedFile, prodKeysText, 'all');
+  assert.deepEqual(
+    splitBack.outputs.map((o) => o.kind),
+    ['base', 'update', 'dlc'],
+  );
+  assert.equal(splitBack.outputs[1].version, 131072);
+});
+
+
 
 

@@ -77,7 +77,7 @@ export const SwitchTab: React.FC = () => {
   const [nativeAndroid] = useState(() => isNativeAndroid());
 
   const [action, setAction] = useState<SwitchAction>('merge');
-  const [folderTarget, setFolderTarget] = useState<'both' | 'exefs' | 'romfs'>('both');
+  const [folderTarget, setFolderTarget] = useState<'both' | 'exefs' | 'romfs' | 'nca'>('both');
   const [mergeFiles, setMergeFiles] = useState<QueuedSwitchFile[]>([]);
   const [toFolderFiles, setToFolderFiles] = useState<QueuedSwitchFile[]>([]);
   const [fromFolderQueue, setFromFolderQueue] = useState<QueuedSwitchFolder[]>([]);
@@ -521,14 +521,18 @@ export const SwitchTab: React.FC = () => {
 
   const handleToFolder = async () => {
     if (toFolderFiles.length === 0) return;
-    if (!keysText || !keysValid) {
+    const isNcaMode = folderTarget === 'nca';
+    if (!isNcaMode && (!keysText || !keysValid)) {
       showError(t('switchKeysRequired'));
       return;
     }
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     setRunning(true);
-    setProgress({ message: t('switchStatusUnpacking'), fraction: 0 });
+    setProgress({
+      message: isNcaMode ? t('switchStatusUnpackingNca') : t('switchStatusUnpacking'),
+      fraction: 0,
+    });
     const start = performance.now();
 
     try {
@@ -540,24 +544,36 @@ export const SwitchTab: React.FC = () => {
           uris: toFolderFiles.map((q) => (q.source as { uri: string }).uri),
           names: toFolderFiles.map((q) => q.source.name),
           outputName: `${getStem(first.name)}_folder`,
-          keysText,
+          keysText: keysText ?? '',
           extractTarget: folderTarget,
           signal: ctrl.signal,
           onProgress: (fraction, message) => setProgress({ message, fraction }),
         });
         const dur = ((performance.now() - start) / 1000).toFixed(2);
+        const verLabel = res.displayVersion
+          ? res.updateVersion
+            ? `${res.displayVersion} (v${res.updateVersion})`
+            : res.displayVersion
+          : res.updateVersion
+            ? `v${res.updateVersion}`
+            : '';
+        const updBadge = res.appliedUpdate
+          ? verLabel
+            ? ` · ${t('switchUpdateAppliedBadge', { version: verLabel })}`
+            : ` · ${t('switchUpdateAppliedSimple')}`
+          : '';
         showSaved(
           res.savedPath || res.outputName,
           undefined,
-          `${dur}s${res.entryCount ? ` · ${res.entryCount} files` : ''}${res.appliedUpdate ? ' · Update applied' : ''}`,
+          `${dur}s${res.entryCount ? ` · ${res.entryCount} files` : ''}${updBadge}`,
         );
       } else {
         const res = await extractSwitchExeFsRomFsZip(
           toFolderFiles.map((q) => (q.source as { file: File }).file),
-          keysText,
+          keysText ?? '',
           (msg, frac) =>
             setProgress({
-              message: `${t('switchStatusUnpacking')} · ${msg}`,
+              message: `${isNcaMode ? t('switchStatusUnpackingNca') : t('switchStatusUnpacking')} · ${msg}`,
               fraction: frac,
             }),
           ctrl.signal,
@@ -565,10 +581,22 @@ export const SwitchTab: React.FC = () => {
         );
         const saved = await downloadBlobAsync(res.outputBlob, res.outputName);
         const dur = ((performance.now() - start) / 1000).toFixed(2);
+        const verLabel = res.displayVersion
+          ? res.updateVersion
+            ? `${res.displayVersion} (v${res.updateVersion})`
+            : res.displayVersion
+          : res.updateVersion
+            ? `v${res.updateVersion}`
+            : '';
+        const updBadge = res.appliedUpdate
+          ? verLabel
+            ? ` · ${t('switchUpdateAppliedBadge', { version: verLabel })}`
+            : ` · ${t('switchUpdateAppliedSimple')}`
+          : '';
         showSaved(
           saved.savedPath || res.outputName,
           res.outputBlob,
-          `${dur}s · ${res.entryCount} files${res.appliedUpdate ? ' · Update applied' : ''}`,
+          `${dur}s · ${res.entryCount} files${updBadge}`,
         );
       }
     } catch (err) {
@@ -758,7 +786,10 @@ export const SwitchTab: React.FC = () => {
   const isFolderMode = action === 'fromFolder';
   const queueEmpty = isFolderMode ? fromFolderQueue.length === 0 : currentList.length === 0;
   const showKeysCard =
-    action === 'toFolder' || action === 'fromFolder' || action === 'unmerge' || action === 'compress';
+    (action === 'toFolder' && folderTarget !== 'nca') ||
+    action === 'fromFolder' ||
+    action === 'unmerge' ||
+    action === 'compress';
   const selectedSplitCount = splitFiles.reduce(
     (sum, item) => sum + (item.selectedSplitIds?.length ?? 0),
     0,
@@ -811,13 +842,14 @@ export const SwitchTab: React.FC = () => {
           <div
             role="radiogroup"
             aria-label="ExeFS / RomFS"
-            className="glass-segmented grid grid-cols-3 gap-1 p-1"
+            className="glass-segmented grid grid-cols-2 sm:grid-cols-4 gap-1 !rounded-3xl sm:!rounded-full p-1.5"
           >
             {(
               [
                 { id: 'both', label: t('switchTargetBoth') },
                 { id: 'exefs', label: t('switchTargetExefs') },
                 { id: 'romfs', label: t('switchTargetRomfs') },
+                { id: 'nca', label: t('switchTargetNca') },
               ] as const
             ).map((opt) => {
               const active = folderTarget === opt.id;
@@ -903,7 +935,11 @@ export const SwitchTab: React.FC = () => {
               {action === 'toFolder' ? (
                 <>
                   <FolderOutput className="h-10 w-10 opacity-55" />
-                  <p className="max-w-md">{t('switchEmptyToFolder')}</p>
+                  <p className="max-w-md">
+                    {folderTarget === 'nca'
+                      ? t('switchEmptyToFolderNca')
+                      : t('switchEmptyToFolder')}
+                  </p>
                 </>
               ) : action === 'fromFolder' ? (
                 <>
@@ -1264,7 +1300,7 @@ export const SwitchTab: React.FC = () => {
           ) : action === 'toFolder' ? (
             <button
               type="button"
-              disabled={toFolderFiles.length === 0 || !keysValid}
+              disabled={toFolderFiles.length === 0 || (folderTarget !== 'nca' && !keysValid)}
               onClick={() => void handleToFolder()}
               className="m3-filled-btn"
             >
@@ -1272,7 +1308,9 @@ export const SwitchTab: React.FC = () => {
                 ? t('switchBtnToFolderExefs')
                 : folderTarget === 'romfs'
                   ? t('switchBtnToFolderRomfs')
-                  : t('switchBtnToFolder')}
+                  : folderTarget === 'nca'
+                    ? t('switchBtnToFolderNca')
+                    : t('switchBtnToFolder')}
             </button>
           ) : action === 'fromFolder' ? (
             <button
