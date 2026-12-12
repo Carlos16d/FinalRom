@@ -416,15 +416,54 @@ public final class FinalRomNativeOutput implements AutoCloseable {
         return segs;
     }
 
+    private static String sanitizeSingleSegment(String rawSeg) {
+        if (rawSeg == null || rawSeg.isEmpty()) return "";
+        int n = rawSeg.length();
+        StringBuilder sb = null;
+        for (int i = 0; i < n; i++) {
+            char c = rawSeg.charAt(i);
+            boolean bad = c < 0x20 || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' || c == '/' || c == '\\';
+            if (bad) {
+                if (sb == null) {
+                    sb = new StringBuilder(n);
+                    sb.append(rawSeg, 0, i);
+                }
+                sb.append('_');
+            } else if (sb != null) {
+                sb.append(c);
+            }
+        }
+        String res = (sb != null ? sb.toString() : rawSeg).trim();
+        if (res.isEmpty() || ".".equals(res) || "..".equals(res)) return "";
+        return res;
+    }
+
     public static List<File> resolveSafeChildFilesFast(File rootDir, List<String> relPaths) throws IOException {
-        String rootCanon = rootDir.getCanonicalPath();
-        String rootPrefix = rootCanon.endsWith(File.separator) ? rootCanon : (rootCanon + File.separator);
+        if (!rootDir.isDirectory() && !rootDir.mkdirs() && !rootDir.isDirectory()) {
+            throw new IOException("Failed to create folder: " + rootDir.getAbsolutePath());
+        }
         Map<String, File> dirCache = new HashMap<>(256);
+        Map<String, File> rawPrefixCache = new HashMap<>(256);
         dirCache.put("", rootDir);
+        rawPrefixCache.put("", rootDir);
 
         List<File> out = new ArrayList<>(relPaths.size());
         for (int i = 0; i < relPaths.size(); i++) {
             String raw = relPaths.get(i);
+            if (raw == null || raw.isEmpty()) {
+                throw new IOException("Empty target path");
+            }
+            int lastSlash = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
+            if (lastSlash > 0) {
+                String rawDir = raw.substring(0, lastSlash);
+                File cachedParent = rawPrefixCache.get(rawDir);
+                String leaf = sanitizeSingleSegment(raw.substring(lastSlash + 1));
+                if (cachedParent != null && !leaf.isEmpty()) {
+                    out.add(new File(cachedParent, leaf));
+                    continue;
+                }
+            }
+
             List<String> segs = sanitizeRelSegments(raw);
             if (segs.isEmpty()) {
                 throw new IOException("Empty target path: " + raw);
@@ -443,14 +482,13 @@ public final class FinalRomNativeOutput implements AutoCloseable {
                         if (!nextDir.isDirectory() && !nextDir.mkdirs() && !nextDir.isDirectory()) {
                             throw new IOException("Failed to create folder: " + nextDir.getAbsolutePath());
                         }
-                        String canon = nextDir.getCanonicalPath();
-                        if (!canon.equals(rootCanon) && !canon.startsWith(rootPrefix)) {
-                            throw new IOException("Unsafe path traversal: " + raw);
-                        }
                         dirCache.put(key, nextDir);
                         cached = nextDir;
                     }
                     parentDir = cached;
+                }
+                if (lastSlash > 0) {
+                    rawPrefixCache.put(raw.substring(0, lastSlash), parentDir);
                 }
             }
             out.add(new File(parentDir, segs.get(lastIdx)));
